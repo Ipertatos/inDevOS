@@ -2,6 +2,7 @@
 #define SYSCALL_H
 
 #include "types.h"
+#include "atomic.h"
 #include "../include/indevos_gui.h"
 #include "../include/indevos_syscall_numbers.h"
 #include "../include/indevos_stat.h"
@@ -249,10 +250,25 @@ typedef struct proc_mmap_region {
     struct proc_mmap_region *next;
 } proc_mmap_region_t;
 
+/* Shared, refcounted fd table (Linux files_struct).  CLONE_FILES
+ * (pthread_create) points several process_t at one table; fork/vfork
+ * without the flag get a copy.  Mutations take lock. */
+typedef struct files_struct {
+    spinlock_t lock;
+    volatile int refcount;
+    file_descriptor_t fd[MAX_OPEN_FILES_SYSCALL];
+} files_struct_t;
+
+#define proc_fds(p) ((p)->files->fd)
+
+#ifndef CLONE_FILES
+#define CLONE_FILES 0x00000400ULL
+#endif
+
 // Process structure
 typedef struct process {
     uint32_t pid;
-    file_descriptor_t fds[MAX_OPEN_FILES_SYSCALL];
+    files_struct_t *files;
     void *brk_start;       // Start of heap
     void *brk_current;     // Current break point
     char cwd[256];         // Current working directory
@@ -539,6 +555,23 @@ void enter_usermode(uint64_t entry_rip, uint64_t user_rsp);
 
 
 int sys_mprotect(void *addr, size_t length, int prot);
+
+files_struct_t *files_alloc(void);
+files_struct_t *files_get(files_struct_t *f);
+void files_put(files_struct_t *f);
+void files_drop(process_t *p);
+uint64_t files_lock(files_struct_t *f);
+void files_unlock(files_struct_t *f, uint64_t flags);
+int files_unshare(process_t *p);
+int allocate_fd_locked(process_t *process);
+int allocate_fd_from_locked(process_t *process, int minfd);
+void free_fd_locked(process_t *process, int fd);
+int fd_install(process_t *p, const file_descriptor_t *tmpl);
+int fd_get(process_t *proc, int fd, file_descriptor_t *out);
+void fd_put(file_descriptor_t *fde);
+void fd_commit_pos(process_t *proc, int fd, const file_descriptor_t *fde);
+int sys_unshare(uint64_t flags);
+
 int sys_clone(uint64_t flags, uint64_t newsp, uint64_t parent_tidptr,
               uint64_t child_tidptr, uint64_t tls);
 int sys_getpgid(pid_t pid);

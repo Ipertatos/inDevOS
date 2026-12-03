@@ -158,17 +158,17 @@ void fifo_pipe_gone(pipe_t *pp) {
 }
 
 static int fifo_install(process_t *p, pipe_t *pp, bool rd, bool nonblock, bool cloexec) {
-    int fd = allocate_fd(p);
-    if (fd < 0) return -EMFILE;
     uint32_t *rc = fd_refcount_create();
-    if (!rc) { free_fd(p, fd); return -ENOMEM; }
-    memset(&p->fds[fd], 0, sizeof(file_descriptor_t));
-    p->fds[fd].in_use = true;
-    p->fds[fd].fd_type = rd ? FD_TYPE_PIPE_READ : FD_TYPE_PIPE_WRITE;
-    p->fds[fd].file_handle = pp;
-    p->fds[fd].ref_count = rc;
-    p->fds[fd].flags = nonblock ? O_NONBLOCK : 0;
-    p->fds[fd].cloexec = cloexec;
+    if (!rc) return -ENOMEM;
+    file_descriptor_t fde;
+    memset(&fde, 0, sizeof(fde));
+    fde.fd_type = rd ? FD_TYPE_PIPE_READ : FD_TYPE_PIPE_WRITE;
+    fde.file_handle = pp;
+    fde.ref_count = rc;
+    fde.flags = nonblock ? O_NONBLOCK : 0;
+    fde.cloexec = cloexec;
+    int fd = fd_install(p, &fde);
+    if (fd < 0) { kfree(rc); return -EMFILE; }
     return fd;
 }
 
@@ -292,18 +292,18 @@ long memfd_create_k(process_t *p, const char *uname, unsigned flags) {
     *o = 0;
     long fd = sys_open_kpath(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
     if (fd < 0) return fd;
-    if (!p->fds[fd].ref_count) return fd;           /* cannot track: left as a plain file */
+    if (!proc_fds(p)[fd].ref_count) return fd;           /* cannot track: left as a plain file */
     klock(&memfd_lock);
     int slot = -1;
     for (int k = 0; k < MEMFD_MAX; k++) if (!memfds[k].owner) { slot = k; break; }
     if (slot >= 0) {
-        memfds[slot].owner = p->fds[fd].ref_count;
+        memfds[slot].owner = proc_fds(p)[fd].ref_count;
         memcpy(memfds[slot].path, path, sizeof(path));
         memfd_n++;
     }
     kunlock(&memfd_lock);
     if (slot < 0) { sys_close((int)fd); vfs_unlink(path); return -EMFILE; }
-    if (flags & 1) p->fds[fd].cloexec = true;
+    if (flags & 1) proc_fds(p)[fd].cloexec = true;
     return fd;
 }
 

@@ -28,14 +28,6 @@ void poll_network_once(void) {
     __atomic_store_n(&poll_net_busy, 0, __ATOMIC_RELEASE);
 }
 
-/* ── Helper: allocate a free fd slot ────────────────────────────────────── */
-static int alloc_fd(process_t *proc) {
-    for (int i = 3; i < MAX_OPEN_FILES_SYSCALL; i++) {
-        if (!proc->fds[i].in_use) return i;
-    }
-    return -EMFILE;
-}
-
 /* ── sys_socket ─────────────────────────────────────────────────────────── */
 int sys_sendto(int fd, const void *buf, uint32_t len, int flags,
                const sockaddr_in_t *dest);
@@ -95,9 +87,6 @@ int sys_socket(int domain, int type, int protocol) {
     process_t *proc = get_current_process();
     if (!proc) return -EINVAL;
 
-    int fd = alloc_fd(proc);
-    if (fd < 0) return -EMFILE;
-
     kernel_socket_t *sock = (kernel_socket_t *)kalloc(sizeof(kernel_socket_t));
     if (!sock) return -ENOMEM;
     memset(sock, 0, sizeof(*sock));
@@ -105,16 +94,23 @@ int sys_socket(int domain, int type, int protocol) {
     sock->type     = type;
     sock->protocol = protocol;
 
-    proc->fds[fd].file_handle = sock;
-    proc->fds[fd].ref_count   = fd_refcount_create();
-    if (!proc->fds[fd].ref_count) {
+    file_descriptor_t fde;
+    memset(&fde, 0, sizeof(fde));
+    fde.file_handle = sock;
+    fde.ref_count   = fd_refcount_create();
+    if (!fde.ref_count) {
         kfree(sock);
         return -ENOMEM;
     }
-    proc->fds[fd].fd_type     = FD_TYPE_SOCKET;
-    proc->fds[fd].flags       = 0;
-    proc->fds[fd].position    = 0;
-    proc->fds[fd].in_use      = true;
+    fde.fd_type     = FD_TYPE_SOCKET;
+    fde.flags       = 0;
+    fde.position    = 0;
+    int fd = fd_install(proc, &fde);
+    if (fd < 0) {
+        kfree(fde.ref_count);
+        kfree(sock);
+        return -EMFILE;
+    }
     return fd;
 }
 
@@ -122,10 +118,10 @@ int sys_socket(int domain, int type, int protocol) {
 int sys_connect(int fd, sockaddr_in_t *addr, uint32_t addrlen) {
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL) return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET) return -ENOTSOCK;
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET) return -ENOTSOCK;
     if (!addr || addrlen < sizeof(sockaddr_in_t)) return -EINVAL;
 
-    kernel_socket_t *sock = (kernel_socket_t *)proc->fds[fd].file_handle;
+    kernel_socket_t *sock = (kernel_socket_t *)proc_fds(proc)[fd].file_handle;
     if (!sock) return -ENOTSOCK;
     if (sock->connected) return -EISCONN;
     if (sock->type == SOCK_DGRAM) {
@@ -175,13 +171,13 @@ int sys_connect(int fd, sockaddr_in_t *addr, uint32_t addrlen) {
              tcp_sock->connection->state == TCP_STATE_SYN_SENT)) {
             /* still handshaking, or failed */
             if (tcp_sock->connection->state == TCP_STATE_SYN_SENT) {
-                if (proc->fds[fd].flags & O_NONBLOCK) return -EINPROGRESS;
+                if (proc_fds(proc)[fd].flags & O_NONBLOCK) return -EINPROGRESS;
             }
         }
         if (!tcp_sock->connection ||
             tcp_sock->connection->state == TCP_STATE_CLOSED)
             return -ECONNREFUSED;
-        if (proc->fds[fd].flags & O_NONBLOCK) return -EINPROGRESS;
+        if (proc_fds(proc)[fd].flags & O_NONBLOCK) return -EINPROGRESS;
     }
 
     tcp_socket_t *tcp_sock = tcp_socket_create();
@@ -199,7 +195,7 @@ int sys_connect(int fd, sockaddr_in_t *addr, uint32_t addrlen) {
     /* Nonblocking sockets must return EINPROGRESS and complete via poll(POLLOUT).
      * Returning 0 after a blocking wait breaks curl Happy Eyeballs: it never
      * sees "Connected" and never writes the TLS ClientHello. */
-    if (proc->fds[fd].flags & O_NONBLOCK) {
+    if (proc_fds(proc)[fd].flags & O_NONBLOCK) {
         /* Always EINPROGRESS on the first connect() of a nonblocking socket so
          * userland (curl Happy Eyeballs) parks on poll(POLLOUT). A second
          * connect() after ESTABLISHED returns 0 via the redo path above. */
@@ -244,9 +240,9 @@ int sys_send(int fd, const void *buf, uint32_t len, int flags) {
     (void)flags;
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL) return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET) return -ENOTSOCK;
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET) return -ENOTSOCK;
 
-    kernel_socket_t *sock = (kernel_socket_t *)proc->fds[fd].file_handle;
+    kernel_socket_t *sock = (kernel_socket_t *)proc_fds(proc)[fd].file_handle;
     if (!sock) return -ENOTSOCK;
     if (sock->type == SOCK_DGRAM) {
         if (!sock->connected || !sock->transport) return -ENOTCONN;
@@ -273,9 +269,9 @@ int sys_recv(int fd, void *buf, uint32_t len, int flags) {
     (void)flags;
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL) return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET) return -ENOTSOCK;
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET) return -ENOTSOCK;
 
-    kernel_socket_t *sock = (kernel_socket_t *)proc->fds[fd].file_handle;
+    kernel_socket_t *sock = (kernel_socket_t *)proc_fds(proc)[fd].file_handle;
     if (!sock) return -ENOTSOCK;
     if (sock->type == SOCK_DGRAM)
         return sys_recvfrom(fd, buf, len, flags, NULL);
@@ -321,11 +317,11 @@ int sys_bind(int fd, const sockaddr_in_t *addr, uint32_t addrlen) {
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL)
         return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET)
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET)
         return -EBADF;
     if (!addr || addrlen < sizeof(sockaddr_in_t))
         return -EINVAL;
-    kernel_socket_t *sock = (kernel_socket_t *)proc->fds[fd].file_handle;
+    kernel_socket_t *sock = (kernel_socket_t *)proc_fds(proc)[fd].file_handle;
     if (!sock || sock->bound)
         return -EINVAL;
     sockaddr_in_t ka;
@@ -367,9 +363,9 @@ int sys_sendto(int fd, const void *buf, uint32_t len, int flags,
     (void)flags;
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL) return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET)
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET)
         return -ENOTSOCK;
-    kernel_socket_t *sock = (kernel_socket_t *)proc->fds[fd].file_handle;
+    kernel_socket_t *sock = (kernel_socket_t *)proc_fds(proc)[fd].file_handle;
     if (!sock || sock->type != SOCK_DGRAM) return -EOPNOTSUPP;
     if (len > 1472) return -EMSGSIZE;
     if (len > 0 && (!buf || !access_ok_user_range((uint64_t)buf, len)))
@@ -413,9 +409,9 @@ int sys_recvfrom(int fd, void *buf, uint32_t len, int flags,
     (void)flags;
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL) return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET)
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET)
         return -ENOTSOCK;
-    kernel_socket_t *sock = (kernel_socket_t *)proc->fds[fd].file_handle;
+    kernel_socket_t *sock = (kernel_socket_t *)proc_fds(proc)[fd].file_handle;
     if (!sock || sock->type != SOCK_DGRAM) return -EOPNOTSUPP;
     if (!sock->transport) return -EINVAL;
     if (len > 0 && (!buf || !access_ok_user_range((uint64_t)buf, len)))
@@ -454,7 +450,7 @@ int sys_recvfrom(int fd, void *buf, uint32_t len, int flags,
             return n;
         }
         /* n < 0: -EAGAIN when empty */
-        if (proc->fds[fd].flags & O_NONBLOCK) {
+        if (proc_fds(proc)[fd].flags & O_NONBLOCK) {
             if (kbuf) kfree(kbuf);
             return n;
         }
@@ -471,9 +467,9 @@ int sys_listen(int fd, int backlog) {
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL)
         return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET)
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET)
         return -EBADF;
-    kernel_socket_t *sock = (kernel_socket_t *)proc->fds[fd].file_handle;
+    kernel_socket_t *sock = (kernel_socket_t *)proc_fds(proc)[fd].file_handle;
     if (!sock || sock->type != SOCK_STREAM || !sock->bound || !sock->transport)
         return -EINVAL;
     if (tcp_socket_listen((tcp_socket_t *)sock->transport, backlog) != 0)
@@ -486,9 +482,9 @@ int sys_accept(int fd, sockaddr_in_t *addr, uint32_t *addrlen) {
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL)
         return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET)
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET)
         return -EBADF;
-    kernel_socket_t *ls = (kernel_socket_t *)proc->fds[fd].file_handle;
+    kernel_socket_t *ls = (kernel_socket_t *)proc_fds(proc)[fd].file_handle;
     if (!ls || !ls->listening || !ls->transport)
         return -EINVAL;
 
@@ -509,11 +505,6 @@ int sys_accept(int fd, sockaddr_in_t *addr, uint32_t *addrlen) {
     if (!acc)
         return -EAGAIN;
 
-    int nfd = alloc_fd(proc);
-    if (nfd < 0) {
-        tcp_socket_close(acc);
-        return -EMFILE;
-    }
     kernel_socket_t *ns = (kernel_socket_t *)kalloc(sizeof(kernel_socket_t));
     if (!ns) {
         tcp_socket_close(acc);
@@ -525,17 +516,25 @@ int sys_accept(int fd, sockaddr_in_t *addr, uint32_t *addrlen) {
     ns->transport = acc;
     ns->connected = true;
     ns->bound = true;
-    proc->fds[nfd].file_handle = ns;
-    proc->fds[nfd].fd_type = FD_TYPE_SOCKET;
-    proc->fds[nfd].ref_count = fd_refcount_create();
-    if (!proc->fds[nfd].ref_count) {
+    file_descriptor_t fde;
+    memset(&fde, 0, sizeof(fde));
+    fde.file_handle = ns;
+    fde.fd_type = FD_TYPE_SOCKET;
+    fde.ref_count = fd_refcount_create();
+    if (!fde.ref_count) {
         kfree(ns);
         tcp_socket_close(acc);
         return -ENOMEM;
     }
-    proc->fds[nfd].flags = 0;
-    proc->fds[nfd].in_use = true;
-    proc->fds[nfd].cloexec = false;
+    fde.flags = 0;
+    fde.cloexec = false;
+    int nfd = fd_install(proc, &fde);
+    if (nfd < 0) {
+        kfree(fde.ref_count);
+        kfree(ns);
+        tcp_socket_close(acc);
+        return -EMFILE;
+    }
 
     if (addr && addrlen) {
         uint32_t alen = 0;
@@ -563,7 +562,7 @@ int sys_setsockopt(int fd, int level, int optname, const void *optval, uint32_t 
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL)
         return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET)
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET)
         return -ENOTSOCK;
     (void)level; (void)optname; (void)optval; (void)optlen;
     return -ENOPROTOOPT;
@@ -573,7 +572,7 @@ int sys_getsockopt(int fd, int level, int optname, void *optval, uint32_t *optle
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL)
         return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET)
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET)
         return -ENOTSOCK;
     (void)level; (void)optname; (void)optval; (void)optlen;
     return -ENOPROTOOPT;
@@ -584,9 +583,9 @@ int sys_shutdown(int fd, int how) {
     process_t *proc = get_current_process();
     if (!proc || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL)
         return -EBADF;
-    if (!proc->fds[fd].in_use || proc->fds[fd].fd_type != FD_TYPE_SOCKET)
+    if (!proc_fds(proc)[fd].in_use || proc_fds(proc)[fd].fd_type != FD_TYPE_SOCKET)
         return -EBADF;
-    kernel_socket_t *sock = (kernel_socket_t *)proc->fds[fd].file_handle;
+    kernel_socket_t *sock = (kernel_socket_t *)proc_fds(proc)[fd].file_handle;
     if (sock && sock->transport) {
         if (sock->type == SOCK_DGRAM)
             udp_pcb_close((udp_pcb_t *)sock->transport);
@@ -611,8 +610,8 @@ extern bool proc_kill_pending(process_t *p);
 
 static kernel_socket_t *lxs_get(process_t *p, int fd) {
     if (!p || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL) return NULL;
-    if (!p->fds[fd].in_use || p->fds[fd].fd_type != FD_TYPE_SOCKET) return NULL;
-    return (kernel_socket_t *)p->fds[fd].file_handle;
+    if (!proc_fds(p)[fd].in_use || proc_fds(p)[fd].fd_type != FD_TYPE_SOCKET) return NULL;
+    return (kernel_socket_t *)proc_fds(p)[fd].file_handle;
 }
 
 bool tcp_conn_at_eof(tcp_connection_t *c) {
@@ -629,8 +628,8 @@ long lx_sock_socket(long domain, long type, long protocol) {
     int fd = sys_socket((int)domain, base, (int)protocol);
     if (fd < 0) return fd;
     process_t *p = get_current_process();
-    if (type & LXS_SOCK_NONBLOCK) p->fds[fd].flags |= O_NONBLOCK;
-    if (type & LXS_SOCK_CLOEXEC) p->fds[fd].cloexec = true;
+    if (type & LXS_SOCK_NONBLOCK) proc_fds(p)[fd].flags |= O_NONBLOCK;
+    if (type & LXS_SOCK_CLOEXEC) proc_fds(p)[fd].cloexec = true;
     return fd;
 }
 
@@ -644,7 +643,7 @@ long lx_sock_recv(int fd, void *ubuf, size_t len, int flags) {
         uint64_t oc; int of;
         return ux_recvmsg(p, fd, s, &v, 1, NULL, NULL, NULL, 0, &oc, &of, flags);
     }
-    bool nb = (p->fds[fd].flags & O_NONBLOCK) || (flags & LXS_MSG_DONTWAIT);
+    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) || (flags & LXS_MSG_DONTWAIT);
     if (s->type == SOCK_DGRAM) {
         if (nb) {
             poll_network_once();
@@ -701,7 +700,7 @@ long lx_sock_send(int fd, const void *ubuf, size_t len, int flags) {
     s->connected = true;
     if (len > 65536) len = 65536;
     if (len == 0) return 0;
-    bool nb = (p->fds[fd].flags & O_NONBLOCK) || (flags & LXS_MSG_DONTWAIT);
+    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) || (flags & LXS_MSG_DONTWAIT);
     extern uint64_t ktime_deadline_ms(uint64_t);
     extern bool     ktime_expired(uint64_t);
     uint64_t deadline = ktime_deadline_ms(60000);
@@ -747,7 +746,7 @@ long lx_sock_recvfrom(int fd, void *ubuf, size_t len, int flags, void *uaddr, ui
                           (uaddr && ualen) ? ualen : NULL, NULL, 0, &oc, &of, flags);
     }
     if (s->type != SOCK_DGRAM) return lx_sock_recv(fd, ubuf, len, flags);
-    bool nb = (p->fds[fd].flags & O_NONBLOCK) || (flags & LXS_MSG_DONTWAIT);
+    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) || (flags & LXS_MSG_DONTWAIT);
     if (!s->transport) return nb ? -EAGAIN : -EINVAL;
     if (nb) {
         poll_network_once();

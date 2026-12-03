@@ -184,28 +184,32 @@ bool ux_fd_gens(void *file_handle, uint32_t *in_gen, uint32_t *out_gen) {
 
 /* ── fd creation ─────────────────────────────────────────────────────────── */
 static long ux_new_fd(process_t *p, ux_ep_t *e, long flags) {
-    int fd = allocate_fd(p);
-    if (fd < 0) return fd;
     kernel_socket_t *ks = (kernel_socket_t *)kalloc(sizeof(kernel_socket_t));
     uint32_t *rc = fd_refcount_create();
     if (!ks || !rc) {
         if (ks) kfree(ks);
         if (rc) kfree(rc);
-        p->fds[fd].in_use = false;
         return -ENOMEM;
     }
     memset(ks, 0, sizeof(*ks));
     ks->domain = AF_UNIX_;
     ks->type = e->type;
     ks->transport = e;
-    p->fds[fd].file_handle = ks;
-    p->fds[fd].ref_count = rc;
-    p->fds[fd].fd_type = FD_TYPE_SOCKET;
-    p->fds[fd].flags = (flags & 04000) ? O_NONBLOCK : 0;
-    p->fds[fd].cloexec = (flags & 02000000) != 0;
-    p->fds[fd].position = 0;
-    p->fds[fd].vfs_fd = -1;
-    p->fds[fd].in_use = true;
+    file_descriptor_t fde;
+    memset(&fde, 0, sizeof(fde));
+    fde.file_handle = ks;
+    fde.ref_count = rc;
+    fde.fd_type = FD_TYPE_SOCKET;
+    fde.flags = (flags & 04000) ? O_NONBLOCK : 0;
+    fde.cloexec = (flags & 02000000) != 0;
+    fde.position = 0;
+    fde.vfs_fd = -1;
+    int fd = fd_install(p, &fde);
+    if (fd < 0) {
+        kfree(rc);
+        kfree(ks);
+        return -EMFILE;
+    }
     return fd;
 }
 
@@ -337,7 +341,7 @@ long ux_connect(process_t *p, int fd, kernel_socket_t *s, const void *uaddr, uin
     if (nl == 0) return -EINVAL;
     ux_ep_t *e = UX(s);
     if (!e) return -EBADF;
-    bool nb = (p->fds[fd].flags & O_NONBLOCK) != 0;
+    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) != 0;
     for (;;) {
         klock(&ux_lock);
         ux_ep_t *t = ux_lookup(nm, nl);
@@ -412,7 +416,7 @@ long ux_accept(process_t *p, int fd, kernel_socket_t *s, void *uaddr, uint32_t *
     ux_ep_t *e = UX(s);
     if (!e) return -EBADF;
     if (e->type == UX_DGRAM) return -EOPNOTSUPP;
-    bool nb = (p->fds[fd].flags & O_NONBLOCK) != 0;
+    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) != 0;
     for (;;) {
         klock(&ux_lock);
         if (e->state != UXS_LISTEN) { kunlock(&ux_lock); return -EINVAL; }
@@ -426,7 +430,7 @@ long ux_accept(process_t *p, int fd, kernel_socket_t *s, void *uaddr, uint32_t *
             kunlock(&ux_lock);
             long nfd = ux_new_fd(p, srv, flags);
             if (nfd < 0) { ux_destroy(srv); return nfd; }
-            ((kernel_socket_t *)p->fds[nfd].file_handle)->connected = true;
+            ((kernel_socket_t *)proc_fds(p)[nfd].file_handle)->connected = true;
             if (uaddr && ualen) ux_put_name(uaddr, ualen, pn, pl);
             return nfd;
         }
@@ -611,7 +615,7 @@ long ux_sendmsg(process_t *p, int fd, kernel_socket_t *s, const ux_iov_t *iov, i
     if (!e) return -EBADF;
     long total = ux_iov_total(iov, niov);
     if (total < 0) return total;
-    bool nb = (p->fds[fd].flags & O_NONBLOCK) || (flags & MSG_DONTWAIT_);
+    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) || (flags & MSG_DONTWAIT_);
     bool msgmode = e->type != UX_STREAM;
     if (msgmode && (uint64_t)total > UX_MSGMAX) return -EMSGSIZE;
     if (!msgmode && total == 0) {
@@ -718,7 +722,7 @@ long ux_recvmsg(process_t *p, int fd, kernel_socket_t *s, const ux_iov_t *iov, i
     *octl = 0; *oflags = 0;
     long total = ux_iov_total(iov, niov);
     if (total < 0) return total;
-    bool nb = (p->fds[fd].flags & O_NONBLOCK) || (flags & MSG_DONTWAIT_);
+    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) || (flags & MSG_DONTWAIT_);
     bool peek = (flags & MSG_PEEK_) != 0;
     bool msgmode = e->type != UX_STREAM;
     /* one message at most per call; stream reads may be short */
