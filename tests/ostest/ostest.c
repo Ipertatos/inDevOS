@@ -3800,7 +3800,216 @@ static int t_tcc_selfhost(char *d, size_t n) {
     R(PASS, "%s built tcc2 (%zd bytes, %lldms); tcc2 ran a static hello; tcc2 built tcc3 (%lldms), identical; %s", cc, s2, ms1, ms2, ver);
 }
 
+/* fdshare.* (batch CLONE_FILES): threads share one fd table; fork copies it. */
+static volatile int fsh_err, fsh_ok;
+static int fsh_fd = -1;
+static void *fsh_close_thr(void *arg) {
+    (void)arg;
+    if (close(fsh_fd) != 0) fsh_err = errno ? errno : 1;
+    fsh_ok = 1;
+    return NULL;
+}
+static int t_fdshare_close(char *d, size_t n) {
+    int pfd[2]; pthread_t t;
+    CHECKE(pipe(pfd) == 0, "pipe");
+    fsh_fd = pfd[1]; fsh_err = fsh_ok = 0;
+    if (pthread_create(&t, NULL, fsh_close_thr, NULL)) { close(pfd[0]); close(pfd[1]); R(SKIP, "pthread_create failed"); }
+    pthread_join(t, NULL);
+    CHECK(!fsh_err, "sibling close errno %d", fsh_err);
+    char b = 'x';
+    ssize_t r = write(pfd[1], &b, 1);
+    CHECK(r < 0 && errno == EBADF, "write after sibling close r=%zd errno=%d", r, errno);
+    close(pfd[0]);
+    R(PASS, "sibling close visible as EBADF");
+}
+static void *fsh_open_thr(void *arg) {
+    (void)arg;
+    int fd = open("/dev/null", O_RDONLY);
+    if (fd < 0) { fsh_err = errno ? errno : 1; return NULL; }
+    fsh_fd = fd;
+    return NULL;
+}
+static int t_fdshare_open(char *d, size_t n) {
+    pthread_t t;
+    fsh_fd = -1; fsh_err = 0;
+    if (pthread_create(&t, NULL, fsh_open_thr, NULL)) R(SKIP, "pthread_create failed");
+    pthread_join(t, NULL);
+    CHECK(!fsh_err && fsh_fd >= 0, "sibling open err=%d fd=%d", fsh_err, fsh_fd);
+    char b;
+    ssize_t r = read(fsh_fd, &b, 1);
+    CHECK(r == 0, "read /dev/null via sibling fd=%d r=%zd errno=%d", fsh_fd, r, errno);
+    CHECK(close(fsh_fd) == 0, "parent close of sibling fd");
+    R(PASS, "sibling open fd %d usable by parent", fsh_fd);
+}
+static void *fsh_dup2_thr(void *arg) {
+    int *pfd = arg;
+    if (dup2(pfd[0], 40) != 40) fsh_err = errno ? errno : 1;
+    return NULL;
+}
+static int t_fdshare_dup2(char *d, size_t n) {
+    int pfd[2]; pthread_t t;
+    CHECKE(pipe(pfd) == 0, "pipe");
+    fsh_err = 0;
+    if (pthread_create(&t, NULL, fsh_dup2_thr, pfd)) { close(pfd[0]); close(pfd[1]); R(SKIP, "pthread_create failed"); }
+    pthread_join(t, NULL);
+    CHECK(!fsh_err, "sibling dup2 errno %d", fsh_err);
+    char b = 'Z';
+    CHECKE(write(pfd[1], &b, 1) == 1, "write");
+    char g = 0;
+    CHECKE(read(40, &g, 1) == 1 && g == 'Z', "parent read fd 40 after sibling dup2");
+    close(pfd[0]); close(pfd[1]); close(40);
+    R(PASS, "sibling dup2(…, 40) visible to parent");
+}
+static volatile int fsh_started;
+static void *fsh_hold_thr(void *arg) {
+    (void)arg;
+    fsh_started = 1;
+    while (fsh_ok == 0) { /* parent signals done */ }
+    return NULL;
+}
+static int t_fdshare_fork(char *d, size_t n) {
+    int pfd[2]; pthread_t t;
+    CHECKE(pipe(pfd) == 0, "pipe");
+    fsh_ok = 0; fsh_started = 0;
+    if (pthread_create(&t, NULL, fsh_hold_thr, NULL)) { close(pfd[0]); close(pfd[1]); R(SKIP, "pthread_create failed"); }
+    while (!fsh_started) { }
+    pid_t c = fork();
+    CHECKE(c >= 0, "fork");
+    if (c == 0) {
+        /* Child has a copy: closing the write end must not affect the parent. */
+        close(pfd[1]);
+        _exit(0);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    char b = 'A';
+    ssize_t r = write(pfd[1], &b, 1);
+    CHECK(r == 1, "parent write after child close r=%zd errno=%d (table was shared?)", r, errno);
+    /* Post-fork open in the parent is not visible to a already-exited child;
+     * fork a second child after a thread opens a new fd, then the new child's
+     * copy should contain it, and closing it in the child must leave the
+     * parent/thread table intact. */
+    int nfd = open("/dev/null", O_RDONLY);
+    CHECKE(nfd >= 0, "open");
+    pid_t c2 = fork();
+    CHECKE(c2 >= 0, "fork2");
+    if (c2 == 0) {
+        int rc = close(nfd);
+        _exit(rc == 0 ? 0 : 2);
+    }
+    waitpid(c2, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "child2 close status 0x%x", st);
+    char z;
+    CHECK(read(nfd, &z, 1) == 0, "parent still has nfd after child2 close");
+    close(nfd); close(pfd[0]); close(pfd[1]);
+    fsh_ok = 1; pthread_join(t, NULL);
+    R(PASS, "fork from threaded process copies the table");
+}
+static int t_fdshare_exec_cloexec(char *d, size_t n) {
+    int pfd[2];
+    CHECKE(pipe(pfd) == 0, "pipe");
+    CHECKE(fcntl(pfd[1], F_SETFD, FD_CLOEXEC) == 0, "F_SETFD CLOEXEC");
+    char nbuf[16]; snprintf(nbuf, sizeof(nbuf), "%d", pfd[1]);
+    pid_t c = fork();
+    CHECKE(c >= 0, "fork");
+    if (c == 0) {
+        close(pfd[0]);
+        char *av[] = { (char *)self_path, "--fdshare-cloexec", nbuf, NULL };
+        execv(self_path, av);
+        _exit(127);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "exec image still had fd (status 0x%x)", st);
+    char b = 'Q';
+    CHECK(write(pfd[1], &b, 1) == 1, "parent still has the CLOEXEC fd after child exec");
+    close(pfd[0]); close(pfd[1]);
+    R(PASS, "exec closed CLOEXEC fd in the new image; parent copy remains");
+}
+#ifndef CLONE_FILES
+#define CLONE_FILES 0x00000400
+#endif
+static void *fsh_alive(void *arg) {
+    int fd = *(int *)arg;
+    /* wait until parent unshares+closes, then try the fd */
+    while (!fsh_ok) { }
+    char b = 'x';
+    /* after unshare, this thread should still have the fd */
+    ssize_t r = write(fd, &b, 1);
+    fsh_err = (r == 1) ? 0 : (errno ? errno : 1);
+    return NULL;
+}
+static int t_fdshare_unshare(char *d, size_t n) {
+    int pfd[2]; pthread_t t;
+    CHECKE(pipe(pfd) == 0, "pipe");
+    fsh_ok = 0; fsh_err = -1;
+    if (pthread_create(&t, NULL, fsh_alive, &pfd[1])) { close(pfd[0]); close(pfd[1]); R(SKIP, "pthread_create failed"); }
+    long u = syscall(SYS_unshare, CLONE_FILES);
+    if (u != 0) { fsh_ok = 1; pthread_join(t, NULL); close(pfd[0]); close(pfd[1]); R(FAIL, "unshare(CLONE_FILES) = %ld errno %d", u, errno); }
+    CHECKE(close(pfd[1]) == 0, "close after unshare");
+    fsh_ok = 1;
+    pthread_join(t, NULL);
+    CHECK(!fsh_err, "sibling write after our unshare+close failed errno %d (table still shared?)", fsh_err);
+    close(pfd[0]);
+    R(PASS, "unshare(CLONE_FILES) gave this thread a private table");
+}
+static int fsh_zfd = -1, fsh_nfd = -1;
+static void *fsh_stress(void *arg) {
+    int id = (int)(intptr_t)arg;
+    char rbuf[64];
+    for (int i = 0; i < 80; i++) {
+        int p[2];
+        if (pipe(p) != 0) { fsh_err = 1; return NULL; }
+        int d = dup(p[0]);
+        if (d < 0) { fsh_err = 2; close(p[0]); close(p[1]); return NULL; }
+        if (dup2(p[1], p[1]) != p[1]) { fsh_err = 3; return NULL; }
+        int n = open("/dev/null", O_RDWR);
+        if (n < 0) { fsh_err = 4; return NULL; }
+        /* Concurrent read/write on a private pipe and on shared /dev/zero|/dev/null,
+         * including close of a dup of the shared read fd while siblings read. */
+        char b = (char)('A' + (i & 15));
+        if (write(p[1], &b, 1) != 1) { fsh_err = 6; return NULL; }
+        char g = 0;
+        if (read(d, &g, 1) != 1 || g != b) { fsh_err = 7; return NULL; }
+        if (fsh_zfd >= 0) {
+            int z = dup(fsh_zfd);
+            if (z < 0) { fsh_err = 8; return NULL; }
+            if (read(z, rbuf, sizeof rbuf) < 0) { fsh_err = 10; return NULL; }
+            if (close(z)) { fsh_err = 11; return NULL; }
+        }
+        if (fsh_nfd >= 0) {
+            if (write(fsh_nfd, rbuf, sizeof rbuf) < 0) { fsh_err = 12; return NULL; }
+        }
+        int x = fcntl(p[0], F_DUPFD, 20);
+        if (x < 0) { fsh_err = 13; return NULL; }
+        if (close(x) || close(n) || close(d) || close(p[0]) || close(p[1])) { fsh_err = 5; return NULL; }
+        (void)id;
+    }
+    return NULL;
+}
+static int t_fdshare_stress(char *d, size_t n) {
+    pthread_t th[4];
+    fsh_err = 0;
+    fsh_zfd = open("/dev/zero", O_RDONLY);
+    fsh_nfd = open("/dev/null", O_WRONLY);
+    for (int i = 0; i < 4; i++)
+        if (pthread_create(&th[i], NULL, fsh_stress, (void *)(intptr_t)i)) {
+            fsh_err = 9; break;
+        }
+    if (fsh_err == 9) {
+        if (fsh_zfd >= 0) close(fsh_zfd);
+        if (fsh_nfd >= 0) close(fsh_nfd);
+        fsh_zfd = fsh_nfd = -1;
+        R(SKIP, "pthread_create failed");
+    }
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    if (fsh_zfd >= 0) close(fsh_zfd);
+    if (fsh_nfd >= 0) close(fsh_nfd);
+    fsh_zfd = fsh_nfd = -1;
+    CHECK(!fsh_err, "stress err=%d", fsh_err);
+    R(PASS, "4 threads x 80 pipe/dup/dup2/open/close/read/write/F_DUPFD");
+}
 static const struct test tests[] = {
+
+
     { "sys", "uname", t_uname, 5, 0 }, { "sys", "pids", t_pids, 5, 0 }, { "sys", "ids", t_ids, 5, 0 },
     { "sys", "clock", t_clock, 10, 0 }, { "sys", "nanosleep", t_nanosleep, 10, 0 },
     { "sys", "sysinfo", t_sysinfo, 5, 0 }, { "sys", "getrandom", t_getrandom, 5, 0 },
@@ -3843,7 +4052,7 @@ static const struct test tests[] = {
     { "epoll", "ctl_errors", t_ep_ctl, 10, 0 }, { "epoll", "tty", t_ep_tty, 5, 0 },
     { "epoll", "edge", t_ep_edge, 10, 0 }, { "epoll", "edge_strict", t_ep_edge2, 10, 0 },
     { "futex", "wait_wake", t_fx_wait_wake, 15, 0 }, { "futex", "private_requeue", t_fx_requeue, 15, 0 },
-    { "futex", "bitset_abs", t_fx_bitset, 10, 0 }, { "futex", "pingpong", t_fx_pingpong, 30, 0 }, { "sched", "short_poll", t_sched_short_poll, 20, 0 },
+    { "futex", "bitset_abs", t_fx_bitset, 10, 0 }, { "futex", "pingpong", t_fx_pingpong, 30, 0 }, { "sched", "short_poll", t_sched_short_poll, 20, 0 }, { "fdshare", "close", t_fdshare_close, 10, 0 }, { "fdshare", "open", t_fdshare_open, 10, 0 }, { "fdshare", "dup2", t_fdshare_dup2, 10, 0 }, { "fdshare", "fork", t_fdshare_fork, 15, 0 }, { "fdshare", "exec_cloexec", t_fdshare_exec_cloexec, 15, 0 }, { "fdshare", "unshare", t_fdshare_unshare, 10, 0 }, { "fdshare", "stress", t_fdshare_stress, 30, 0 },
     { "mem", "munmap_threads", t_mm_munmap_threads, 30, 0 },
     { "timerfd", "basic", t_tfd_basic, 15, 0 }, { "signalfd", "basic", t_sfd_basic, 15, 0 },
     { "eventfd", "semantics", t_efd_sem, 15, 0 }, { "epoll", "nested", t_ep_nested, 15, 0 },
@@ -3942,6 +4151,13 @@ static int run_one(const struct test *t, char *detail, size_t dn, long long *ms)
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 3 && !strcmp(argv[1], "--fdshare-cloexec")) {
+        int fd = atoi(argv[2]);
+        char b = 'x';
+        ssize_t r = write(fd, &b, 1);
+        /* CLOEXEC: the fd must be closed in the new image. */
+        return (r < 0 && errno == EBADF) ? 0 : 1;
+    }
     if (argc >= 2 && !strcmp(argv[1], "--child-big")) return cb_child(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "--child-argv")) {
         printf("argc=%d", argc); for (int i = 2; i < argc; i++) printf("|%s", argv[i]);
