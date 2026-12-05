@@ -567,6 +567,7 @@ int allocate_fd_locked(process_t *process);
 int allocate_fd_from_locked(process_t *process, int minfd);
 void free_fd_locked(process_t *process, int fd);
 int fd_install(process_t *p, const file_descriptor_t *tmpl);
+uint32_t *fd_refcount_create(void);
 int fd_get(process_t *proc, int fd, file_descriptor_t *out);
 void fd_put(file_descriptor_t *fde);
 void fd_commit_pos(process_t *proc, int fd, const file_descriptor_t *fde);

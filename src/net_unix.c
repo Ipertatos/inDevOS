@@ -82,6 +82,8 @@ static uint32_t ux_autobind_ctr;
 
 extern int  allocate_fd(process_t *process);
 extern uint32_t *fd_refcount_create(void);
+extern int fd_get(process_t *proc, int fd, file_descriptor_t *out);
+extern void fd_put(file_descriptor_t *fde);
 extern int  fd_flight_get(process_t *proc, int fd, file_descriptor_t *out);
 extern int  fd_flight_install(process_t *proc, const file_descriptor_t *f, bool cloexec);
 extern void fd_flight_release(file_descriptor_t *f);
@@ -323,30 +325,32 @@ static int ux_sleep(process_t *p) {
 }
 
 long ux_connect(process_t *p, int fd, kernel_socket_t *s, const void *uaddr, uint32_t alen) {
+    file_descriptor_t fde;
+    if (fd_get(p, fd, &fde) < 0) return -EBADF;
     char nm[UX_NAMEMAX];
     int nl = 0;
     if (alen >= 2) {
         uint16_t fam = 0;
-        if (copy_from_user(&fam, uaddr, 2)) return -EFAULT;
+        if (copy_from_user(&fam, uaddr, 2)) { fd_put(&fde); return -EFAULT; }
         if (fam == 0 && s->type == UX_DGRAM) {           /* AF_UNSPEC: dissolve */
             klock(&ux_lock);
             UX(s)->peer = NULL; UX(s)->peer_gone = false; UX(s)->state = UXS_NEW;
             kunlock(&ux_lock);
             s->connected = false;
-            return 0;
+            { fd_put(&fde); return 0; }
         }
     }
     long r = lx_unix_parse_addr(p, uaddr, alen, nm, &nl);
-    if (r < 0) return r;
-    if (nl == 0) return -EINVAL;
+    if (r < 0) { fd_put(&fde); return r; }
+    if (nl == 0) { fd_put(&fde); return -EINVAL; }
     ux_ep_t *e = UX(s);
-    if (!e) return -EBADF;
-    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) != 0;
+    if (!e) { fd_put(&fde); return -EBADF; }
+    bool nb = (fde.flags & O_NONBLOCK) != 0;
     for (;;) {
         klock(&ux_lock);
         ux_ep_t *t = ux_lookup(nm, nl);
-        if (!t) { kunlock(&ux_lock); return nm[0] ? -ENOENT : -ECONNREFUSED; }
-        if (t->type != e->type) { kunlock(&ux_lock); return -EPROTOTYPE; }
+        if (!t) { kunlock(&ux_lock); { fd_put(&fde); return nm[0] ? -ENOENT : -ECONNREFUSED; } }
+        if (t->type != e->type) { kunlock(&ux_lock); { fd_put(&fde); return -EPROTOTYPE; } }
         if (e->type == UX_DGRAM) {
             e->peer = t;
             e->peer_gone = false;
@@ -354,15 +358,15 @@ long ux_connect(process_t *p, int fd, kernel_socket_t *s, const void *uaddr, uin
             e->state = UXS_CONN;
             kunlock(&ux_lock);
             s->connected = true;
-            return 0;
+            { fd_put(&fde); return 0; }
         }
-        if (e->state == UXS_CONN) { kunlock(&ux_lock); return -EISCONN; }
-        if (e->state == UXS_LISTEN) { kunlock(&ux_lock); return -EINVAL; }
-        if (t->state != UXS_LISTEN) { kunlock(&ux_lock); return -ECONNREFUSED; }
+        if (e->state == UXS_CONN) { kunlock(&ux_lock); { fd_put(&fde); return -EISCONN; } }
+        if (e->state == UXS_LISTEN) { kunlock(&ux_lock); { fd_put(&fde); return -EINVAL; } }
+        if (t->state != UXS_LISTEN) { kunlock(&ux_lock); { fd_put(&fde); return -ECONNREFUSED; } }
         if (t->nbl < t->backlog) {
             kunlock(&ux_lock);
             ux_ep_t *srv = ux_ep_new(e->type, NULL);
-            if (!srv) return -ENOMEM;
+            if (!srv) { fd_put(&fde); return -ENOMEM; }
             klock(&ux_lock);
             /* re-validate: listener may have gone while unlocked */
             if (ux_lookup(nm, nl) != t || t->state != UXS_LISTEN || t->nbl >= t->backlog ||
@@ -386,12 +390,12 @@ long ux_connect(process_t *p, int fd, kernel_socket_t *s, const void *uaddr, uin
             kunlock(&ux_lock);
             kpoll_wake();                   /* c18: listener readable */
             s->connected = true;
-            return 0;
+            { fd_put(&fde); return 0; }
         }
         kunlock(&ux_lock);
-        if (nb) return -EAGAIN;
+        if (nb) { fd_put(&fde); return -EAGAIN; }
         r = ux_sleep(p);
-        if (r) return r;
+        if (r) { fd_put(&fde); return r; }
     }
 }
 
@@ -413,13 +417,15 @@ static long ux_put_name(void *uaddr, uint32_t *ualen, const char *name, int nlen
 }
 
 long ux_accept(process_t *p, int fd, kernel_socket_t *s, void *uaddr, uint32_t *ualen, long flags) {
+    file_descriptor_t fde;
+    if (fd_get(p, fd, &fde) < 0) return -EBADF;
     ux_ep_t *e = UX(s);
-    if (!e) return -EBADF;
-    if (e->type == UX_DGRAM) return -EOPNOTSUPP;
-    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) != 0;
+    if (!e) { fd_put(&fde); return -EBADF; }
+    if (e->type == UX_DGRAM) { fd_put(&fde); return -EOPNOTSUPP; }
+    bool nb = (fde.flags & O_NONBLOCK) != 0;
     for (;;) {
         klock(&ux_lock);
-        if (e->state != UXS_LISTEN) { kunlock(&ux_lock); return -EINVAL; }
+        if (e->state != UXS_LISTEN) { kunlock(&ux_lock); { fd_put(&fde); return -EINVAL; } }
         if (e->nbl > 0) {
             ux_ep_t *srv = e->bl[0];
             for (int i = 1; i < e->nbl; i++) e->bl[i - 1] = e->bl[i];
@@ -429,15 +435,15 @@ long ux_accept(process_t *p, int fd, kernel_socket_t *s, void *uaddr, uint32_t *
             int pl = srv->peer ? ux_dn(srv->peer, pn) : 0;
             kunlock(&ux_lock);
             long nfd = ux_new_fd(p, srv, flags);
-            if (nfd < 0) { ux_destroy(srv); return nfd; }
+            if (nfd < 0) { ux_destroy(srv); { fd_put(&fde); return nfd; } }
             ((kernel_socket_t *)proc_fds(p)[nfd].file_handle)->connected = true;
             if (uaddr && ualen) ux_put_name(uaddr, ualen, pn, pl);
-            return nfd;
+            { fd_put(&fde); return nfd; }
         }
         kunlock(&ux_lock);
-        if (nb) return -EAGAIN;
+        if (nb) { fd_put(&fde); return -EAGAIN; }
         long r = ux_sleep(p);
-        if (r) return r;
+        if (r) { fd_put(&fde); return r; }
     }
 }
 
@@ -611,28 +617,30 @@ static long ux_parse_cmsg(process_t *p, const void *uctl, uint64_t clen,
 
 long ux_sendmsg(process_t *p, int fd, kernel_socket_t *s, const ux_iov_t *iov, int niov,
                 const void *uname, uint32_t namelen, const void *uctl, uint64_t ctllen, int flags) {
+    file_descriptor_t fde;
+    if (fd_get(p, fd, &fde) < 0) return -EBADF;
     ux_ep_t *e = UX(s);
-    if (!e) return -EBADF;
+    if (!e) { fd_put(&fde); return -EBADF; }
     long total = ux_iov_total(iov, niov);
-    if (total < 0) return total;
-    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) || (flags & MSG_DONTWAIT_);
+    if (total < 0) { fd_put(&fde); return total; }
+    bool nb = (fde.flags & O_NONBLOCK) || (flags & MSG_DONTWAIT_);
     bool msgmode = e->type != UX_STREAM;
-    if (msgmode && (uint64_t)total > UX_MSGMAX) return -EMSGSIZE;
+    if (msgmode && (uint64_t)total > UX_MSGMAX) { fd_put(&fde); return -EMSGSIZE; }
     if (!msgmode && total == 0) {
-        if (e->shut_wr) return -EPIPE;
-        return e->state == UXS_CONN ? 0 : -ENOTCONN;
+        if (e->shut_wr) { fd_put(&fde); return -EPIPE; }
+        { fd_put(&fde); return e->state == UXS_CONN ? 0 : -ENOTCONN; }
     }
 
     char to[UX_NAMEMAX];
     int tol = 0;
     if (uname && namelen && e->type == UX_DGRAM) {
         long r = lx_unix_parse_addr(p, uname, namelen, to, &tol);
-        if (r < 0) return r;
+        if (r < 0) { fd_put(&fde); return r; }
     }
     file_descriptor_t *fl = NULL;
     int nfl = 0;
     long r = ux_parse_cmsg(p, uctl, ctllen, &fl, &nfl);
-    if (r < 0) return r;
+    if (r < 0) { fd_put(&fde); return r; }
 
     uint64_t sent = 0;
     long result = 0;
@@ -709,7 +717,7 @@ long ux_sendmsg(process_t *p, int fd, kernel_socket_t *s, const ux_iov_t *iov, i
         for (int i = 0; i < nfl; i++) fd_flight_release(&fl[i]);
         kfree(fl);
     }
-    return result;
+    { fd_put(&fde); return result; }
 }
 
 /* recvmsg: ctl/ctllen user control buffer; *octl = bytes of control used,
@@ -717,18 +725,20 @@ long ux_sendmsg(process_t *p, int fd, kernel_socket_t *s, const ux_iov_t *iov, i
 long ux_recvmsg(process_t *p, int fd, kernel_socket_t *s, const ux_iov_t *iov, int niov,
                 void *uname, uint32_t *unamelen, void *uctl, uint64_t ctllen,
                 uint64_t *octl, int *oflags, int flags) {
+    file_descriptor_t fde;
+    if (fd_get(p, fd, &fde) < 0) return -EBADF;
     ux_ep_t *e = UX(s);
-    if (!e) return -EBADF;
+    if (!e) { fd_put(&fde); return -EBADF; }
     *octl = 0; *oflags = 0;
     long total = ux_iov_total(iov, niov);
-    if (total < 0) return total;
-    bool nb = (proc_fds(p)[fd].flags & O_NONBLOCK) || (flags & MSG_DONTWAIT_);
+    if (total < 0) { fd_put(&fde); return total; }
+    bool nb = (fde.flags & O_NONBLOCK) || (flags & MSG_DONTWAIT_);
     bool peek = (flags & MSG_PEEK_) != 0;
     bool msgmode = e->type != UX_STREAM;
     /* one message at most per call; stream reads may be short */
     uint32_t cap = (uint32_t)((uint64_t)total > UX_MSGMAX ? UX_MSGMAX : (uint64_t)total);
     uint8_t *k = (uint8_t *)kalloc(cap ? cap : 1);
-    if (!k) { serial_printf("ux: recv kalloc(%u) failed\n", cap); return -ENOMEM; }
+    if (!k) { serial_printf("ux: recv kalloc(%u) failed\n", cap); { fd_put(&fde); return -ENOMEM; } }
     int spins = 0;
 
     uint32_t got = 0, mlen = 0;
@@ -840,5 +850,5 @@ long ux_recvmsg(process_t *p, int fd, kernel_socket_t *s, const ux_iov_t *iov, i
         kfree(fl);
     }
     kfree(k);
-    return r;
+    { fd_put(&fde); return r; }
 }

@@ -4007,6 +4007,118 @@ static int t_fdshare_stress(char *d, size_t n) {
     CHECK(!fsh_err, "stress err=%d", fsh_err);
     R(PASS, "4 threads x 80 pipe/dup/dup2/open/close/read/write/F_DUPFD");
 }
+
+/* Concurrent close vs poll/ioctl/lseek/fstat/recv/send on a shared table. */
+static int fsh_pp[2] = {-1,-1}, fsh_ux[2] = {-1,-1}, fsh_tty = -1;
+static void *fsh_pin_thr(void *arg) {
+    int id = (int)(intptr_t)arg;
+    char buf[64];
+    struct pollfd pfd;
+    struct stat st;
+    int i;
+    for (i = 0; i < 60; i++) {
+        if (id == 0) {
+            /* Closer: dup and close shared fds (object must stay for siblings). */
+            if (fsh_pp[0] >= 0) { int d = dup(fsh_pp[0]); if (d >= 0) close(d); }
+            if (fsh_ux[0] >= 0) { int d = dup(fsh_ux[0]); if (d >= 0) close(d); }
+            if (fsh_tty >= 0) { int d = dup(fsh_tty); if (d >= 0) close(d); }
+        } else if (id == 1) {
+            if (fsh_pp[0] >= 0) {
+                pfd.fd = fsh_pp[0]; pfd.events = POLLIN | POLLOUT; pfd.revents = 0;
+                (void)poll(&pfd, 1, 0);
+                int avail = 0; (void)ioctl(fsh_pp[0], FIONREAD, &avail);
+                (void)lseek(fsh_pp[0], 0, SEEK_CUR); /* ESPIPE is fine */
+                (void)fstat(fsh_pp[0], &st);
+            }
+            if (fsh_tty >= 0) {
+                pfd.fd = fsh_tty; pfd.events = POLLIN | POLLOUT; pfd.revents = 0;
+                (void)poll(&pfd, 1, 0);
+                int avail = 0; (void)ioctl(fsh_tty, FIONREAD, &avail);
+                (void)fstat(fsh_tty, &st);
+            }
+        } else if (id == 2) {
+            if (fsh_pp[1] >= 0) {
+                buf[0] = 'P';
+                (void)write(fsh_pp[1], buf, 1);
+            }
+            if (fsh_pp[0] >= 0) {
+                (void)read(fsh_pp[0], buf, 1);
+            }
+        } else {
+            if (fsh_ux[1] >= 0) {
+                buf[0] = 'U';
+                (void)send(fsh_ux[1], buf, 1, MSG_DONTWAIT);
+            }
+            if (fsh_ux[0] >= 0) {
+                (void)recv(fsh_ux[0], buf, sizeof buf, MSG_DONTWAIT);
+                (void)fstat(fsh_ux[0], &st);
+            }
+        }
+    }
+    return NULL;
+}
+static int t_fdshare_stress_pin(char *d, size_t n) {
+    pthread_t th[4];
+    int i, tcp[2] = {-1,-1};
+    struct sockaddr_in a;
+    socklen_t al = sizeof(a);
+    fsh_err = 0;
+    if (pipe(fsh_pp) != 0) R(FAIL, "pipe");
+    (void)fcntl(fsh_pp[0], F_SETFL, O_NONBLOCK);
+    (void)fcntl(fsh_pp[1], F_SETFL, O_NONBLOCK);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fsh_ux) != 0) {
+        close(fsh_pp[0]); close(fsh_pp[1]);
+        R(SKIP, "socketpair");
+    }
+    (void)fcntl(fsh_ux[0], F_SETFL, O_NONBLOCK);
+    (void)fcntl(fsh_ux[1], F_SETFL, O_NONBLOCK);
+    /* loopback TCP if available (best-effort) */
+    tcp[0] = socket(AF_INET, SOCK_STREAM, 0);
+    tcp[1] = socket(AF_INET, SOCK_STREAM, 0);
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(0x7f000001);
+    a.sin_port = 0;
+    if (tcp[0] >= 0 && tcp[1] >= 0 && bind(tcp[0], (struct sockaddr *)&a, sizeof(a)) == 0 &&
+        getsockname(tcp[0], (struct sockaddr *)&a, &al) == 0 && listen(tcp[0], 1) == 0) {
+        (void)fcntl(tcp[0], F_SETFL, O_NONBLOCK);
+        (void)fcntl(tcp[1], F_SETFL, O_NONBLOCK);
+        (void)connect(tcp[1], (struct sockaddr *)&a, al);
+        int acc = accept(tcp[0], NULL, NULL);
+        if (acc >= 0) { close(tcp[0]); tcp[0] = acc; }
+        (void)fcntl(tcp[0], F_SETFL, O_NONBLOCK);
+        /* send/recv vs close of a dup, using these as extra fds */
+        (void)tcp;
+    }
+    fsh_tty = open("/dev/tty", O_RDWR | O_NONBLOCK);
+    if (fsh_tty < 0) fsh_tty = dup(0);
+    for (i = 0; i < 4; i++)
+        if (pthread_create(&th[i], NULL, fsh_pin_thr, (void *)(intptr_t)i)) {
+            fsh_err = 9; break;
+        }
+    if (fsh_err == 9) {
+        for (i = 0; i < 2; i++) { if (fsh_pp[i]>=0) close(fsh_pp[i]); if (fsh_ux[i]>=0) close(fsh_ux[i]); if (tcp[i]>=0) close(tcp[i]); }
+        if (fsh_tty>=0) close(fsh_tty);
+        fsh_pp[0]=fsh_pp[1]=fsh_ux[0]=fsh_ux[1]=fsh_tty=-1;
+        R(SKIP, "pthread_create failed");
+    }
+    /* closer + poller on the live TCP fds too */
+    for (i = 0; i < 40 && tcp[0] >= 0 && tcp[1] >= 0; i++) {
+        int d = dup(tcp[0]); if (d >= 0) close(d);
+        char b = 'T';
+        (void)send(tcp[1], &b, 1, MSG_DONTWAIT);
+        (void)recv(tcp[0], &b, 1, MSG_DONTWAIT);
+        struct pollfd pf = { .fd = tcp[0], .events = POLLIN | POLLOUT };
+        (void)poll(&pf, 1, 0);
+        struct stat st; (void)fstat(tcp[0], &st);
+    }
+    for (i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    for (i = 0; i < 2; i++) { if (fsh_pp[i]>=0) close(fsh_pp[i]); if (fsh_ux[i]>=0) close(fsh_ux[i]); if (tcp[i]>=0) close(tcp[i]); }
+    if (fsh_tty>=0 && fsh_tty != 0) close(fsh_tty);
+    fsh_pp[0]=fsh_pp[1]=fsh_ux[0]=fsh_ux[1]=fsh_tty=-1;
+    CHECK(!fsh_err, "stress_pin err=%d", fsh_err);
+    R(PASS, "close vs poll/ioctl/lseek/fstat/recv/send on pipe, AF_UNIX, loopback, tty-like");
+}
 static const struct test tests[] = {
 
 
@@ -4052,7 +4164,7 @@ static const struct test tests[] = {
     { "epoll", "ctl_errors", t_ep_ctl, 10, 0 }, { "epoll", "tty", t_ep_tty, 5, 0 },
     { "epoll", "edge", t_ep_edge, 10, 0 }, { "epoll", "edge_strict", t_ep_edge2, 10, 0 },
     { "futex", "wait_wake", t_fx_wait_wake, 15, 0 }, { "futex", "private_requeue", t_fx_requeue, 15, 0 },
-    { "futex", "bitset_abs", t_fx_bitset, 10, 0 }, { "futex", "pingpong", t_fx_pingpong, 30, 0 }, { "sched", "short_poll", t_sched_short_poll, 20, 0 }, { "fdshare", "close", t_fdshare_close, 10, 0 }, { "fdshare", "open", t_fdshare_open, 10, 0 }, { "fdshare", "dup2", t_fdshare_dup2, 10, 0 }, { "fdshare", "fork", t_fdshare_fork, 15, 0 }, { "fdshare", "exec_cloexec", t_fdshare_exec_cloexec, 15, 0 }, { "fdshare", "unshare", t_fdshare_unshare, 10, 0 }, { "fdshare", "stress", t_fdshare_stress, 30, 0 },
+    { "futex", "bitset_abs", t_fx_bitset, 10, 0 }, { "futex", "pingpong", t_fx_pingpong, 30, 0 }, { "sched", "short_poll", t_sched_short_poll, 20, 0 }, { "fdshare", "close", t_fdshare_close, 10, 0 }, { "fdshare", "open", t_fdshare_open, 10, 0 }, { "fdshare", "dup2", t_fdshare_dup2, 10, 0 }, { "fdshare", "fork", t_fdshare_fork, 15, 0 }, { "fdshare", "exec_cloexec", t_fdshare_exec_cloexec, 15, 0 }, { "fdshare", "unshare", t_fdshare_unshare, 10, 0 }, { "fdshare", "stress", t_fdshare_stress, 30, 0 }, { "fdshare", "stress_pin", t_fdshare_stress_pin, 30, 0 },
     { "mem", "munmap_threads", t_mm_munmap_threads, 30, 0 },
     { "timerfd", "basic", t_tfd_basic, 15, 0 }, { "signalfd", "basic", t_sfd_basic, 15, 0 },
     { "eventfd", "semantics", t_efd_sem, 15, 0 }, { "epoll", "nested", t_ep_nested, 15, 0 },

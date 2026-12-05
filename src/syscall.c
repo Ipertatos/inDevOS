@@ -258,6 +258,9 @@ void init_process_system(void) {
         proc_fds(current_process)[STDIN_FILENO].in_use = true;
         proc_fds(current_process)[STDOUT_FILENO].in_use = true;
         proc_fds(current_process)[STDERR_FILENO].in_use = true;
+        proc_fds(current_process)[STDIN_FILENO].ref_count = fd_refcount_create();
+        proc_fds(current_process)[STDOUT_FILENO].ref_count = fd_refcount_create();
+        proc_fds(current_process)[STDERR_FILENO].ref_count = fd_refcount_create();
     }
     
     current_process->uid = user_current_uid();
@@ -334,6 +337,7 @@ void files_unlock(files_struct_t *f, uint64_t flags) {
 
 /* Close the underlying object of a detached fd entry (no table slot). */
 static void fd_release_object(file_descriptor_t *fde);
+uint32_t *fd_refcount_create(void);
 
 void files_put(files_struct_t *f) {
     if (!f) return;
@@ -443,13 +447,27 @@ int allocate_fd_locked(process_t *process) {
 int fd_install(process_t *p, const file_descriptor_t *tmpl) {
     if (!p || !p->files || !tmpl)
         return -EMFILE;
+    file_descriptor_t local;
+    uint32_t *owned = NULL;
+    const file_descriptor_t *use = tmpl;
+    if (!tmpl->ref_count) {
+        owned = fd_refcount_create();
+        if (!owned)
+            return -ENOMEM;
+        local = *tmpl;
+        local.ref_count = owned;
+        use = &local;
+        owned = NULL;
+    }
     uint64_t fl = files_lock(p->files);
     int fd = allocate_fd_locked(p);
     if (fd < 0) {
         files_unlock(p->files, fl);
+        if (use->ref_count && use != tmpl)
+            kfree(use->ref_count);
         return -EMFILE;
     }
-    proc_fds(p)[fd] = *tmpl;
+    proc_fds(p)[fd] = *use;
     proc_fds(p)[fd].in_use = true;
     files_unlock(p->files, fl);
     return fd;
@@ -459,29 +477,37 @@ int fd_install(process_t *p, const file_descriptor_t *tmpl) {
 int fd_get(process_t *proc, int fd, file_descriptor_t *out) {
     if (!proc || !proc->files || !out || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL)
         return -EBADF;
-    uint64_t fl = files_lock(proc->files);
-    if (!proc_fds(proc)[fd].in_use) {
-        files_unlock(proc->files, fl);
-        return -EBADF;
-    }
-    /* create() starts at 1 for the table slot. The pin is an extra ref;
-     * without it, fd_put saw 1 and kfree'd a cell the slot still pointed at
-     * (stdio/TTY often have no ref_count), corrupting the kalloc heap. */
-    if (!proc_fds(proc)[fd].ref_count) {
-        proc_fds(proc)[fd].ref_count = fd_refcount_create();
-        if (!proc_fds(proc)[fd].ref_count) {
+    uint32_t *fresh = NULL;
+    for (;;) {
+        uint64_t fl = files_lock(proc->files);
+        if (!proc_fds(proc)[fd].in_use) {
             files_unlock(proc->files, fl);
-            return -ENOMEM;
+            if (fresh) kfree(fresh);
+            return -EBADF;
         }
+        /* create() starts at 1 for the table slot. The pin is an extra ref.
+         * Allocate the cell before taking files_lock (IRQs off). */
+        if (!proc_fds(proc)[fd].ref_count) {
+            if (!fresh) {
+                files_unlock(proc->files, fl);
+                fresh = fd_refcount_create();
+                if (!fresh)
+                    return -ENOMEM;
+                continue;
+            }
+            proc_fds(proc)[fd].ref_count = fresh;
+            fresh = NULL;
+        }
+        __sync_add_and_fetch(proc_fds(proc)[fd].ref_count, 1);
+        *out = proc_fds(proc)[fd];
+        if (out->fd_type == FD_TYPE_PIPE_READ)
+            pipe_fork_dup_reader((pipe_t *)out->file_handle);
+        else if (out->fd_type == FD_TYPE_PIPE_WRITE)
+            pipe_fork_dup_writer((pipe_t *)out->file_handle);
+        files_unlock(proc->files, fl);
+        if (fresh) kfree(fresh);
+        return 0;
     }
-    __sync_add_and_fetch(proc_fds(proc)[fd].ref_count, 1);
-    *out = proc_fds(proc)[fd];
-    if (out->fd_type == FD_TYPE_PIPE_READ)
-        pipe_fork_dup_reader((pipe_t *)out->file_handle);
-    else if (out->fd_type == FD_TYPE_PIPE_WRITE)
-        pipe_fork_dup_writer((pipe_t *)out->file_handle);
-    files_unlock(proc->files, fl);
-    return 0;
 }
 
 void fd_put(file_descriptor_t *fde) {
@@ -832,6 +858,9 @@ process_t* process_alloc(void) {
             proc_fds(&processes[i])[STDIN_FILENO].in_use = true;
             proc_fds(&processes[i])[STDOUT_FILENO].in_use = true;
             proc_fds(&processes[i])[STDERR_FILENO].in_use = true;
+            proc_fds(&processes[i])[STDIN_FILENO].ref_count = fd_refcount_create();
+            proc_fds(&processes[i])[STDOUT_FILENO].ref_count = fd_refcount_create();
+            proc_fds(&processes[i])[STDERR_FILENO].ref_count = fd_refcount_create();
             processes[i].uid = user_current_uid();
             processes[i].gid = user_current_gid();
             processes[i].cont_tty = -1;
@@ -1874,24 +1903,26 @@ int sys_close(int fd) {
 
 int sys_seek(int fd, off_t offset, int whence) {
     process_t *proc = get_current_process();
-    
-    if (fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL || !proc_fds(proc)[fd].in_use) {
+    file_descriptor_t fde;
+    if (fd_get(proc, fd, &fde) < 0)
         return -EBADF;
-    }
 
-    if (proc_fds(proc)[fd].fd_type == FD_TYPE_VFS_DIR) {
+    if (fde.fd_type == FD_TYPE_VFS_DIR) {
+        fd_put(&fde);
         return -EISDIR;
     }
 
-    if (proc_fds(proc)[fd].fd_type == FD_TYPE_VFS) {
-        int vfs_whence = whence;
-        int result = vfs_seek(proc_fds(proc)[fd].vfs_fd, (int32_t)offset, vfs_whence);
+    if (fde.fd_type == FD_TYPE_VFS) {
+        int result = vfs_seek(fde.vfs_fd, (int32_t)offset, whence);
         if (result >= 0) {
-            proc_fds(proc)[fd].position = (uint32_t)result;
+            fde.position = (uint32_t)result;
+            fd_commit_pos(proc, fd, &fde);
         }
+        fd_put(&fde);
         return result;
     }
 
+    fd_put(&fde);
     return -EBADF;
 }
 
@@ -4195,16 +4226,28 @@ int sys_select(int nfds, fd_set_t *readfds, fd_set_t *writefds, fd_set_t *except
     memset(&outr, 0, sizeof(outr));
     memset(&outw, 0, sizeof(outw));
 
+    file_descriptor_t sel_pin[MAX_OPEN_FILES_SYSCALL];
+    uint8_t sel_have[MAX_OPEN_FILES_SYSCALL];
+    memset(sel_have, 0, sizeof(sel_have));
+    int sel_lim = nfds < MAX_OPEN_FILES_SYSCALL ? nfds : MAX_OPEN_FILES_SYSCALL;
+    for (int fd = 0; fd < sel_lim; fd++) {
+        if ((readfds && FD_ISSET(fd, &kr)) || (writefds && FD_ISSET(fd, &kw))) {
+            if (fd_get(proc, fd, &sel_pin[fd]) == 0)
+                sel_have[fd] = 1;
+        }
+    }
+
+    int sel_ret;
     for (;;) {
         int n = 0;
         for (int fd = 0; fd < nfds; fd++) {
+            file_descriptor_t *fde = (fd < MAX_OPEN_FILES_SYSCALL && sel_have[fd]) ? &sel_pin[fd] : NULL;
             if (FD_ISSET(fd, &kr)) {
                 if (fd == STDIN_FILENO && keyboard_get_buffer_length() > 0) {
                     FD_SET_BIT(fd, &outr);
                     n++;
-                } else if (fd >= 0 && fd < MAX_OPEN_FILES_SYSCALL && proc_fds(proc)[fd].in_use &&
-                           proc_fds(proc)[fd].fd_type == FD_TYPE_PIPE_READ) {
-                    int a = pipe_available((pipe_t *)proc_fds(proc)[fd].file_handle);
+                } else if (fde && fde->fd_type == FD_TYPE_PIPE_READ) {
+                    int a = pipe_available((pipe_t *)fde->file_handle);
                     if (a > 0) {
                         FD_SET_BIT(fd, &outr);
                         n++;
@@ -4215,32 +4258,38 @@ int sys_select(int nfds, fd_set_t *readfds, fd_set_t *writefds, fd_set_t *except
                 if (fd >= 1 && fd <= 2) {
                     FD_SET_BIT(fd, &outw);
                     n++;
-                } else if (fd >= 0 && fd < MAX_OPEN_FILES_SYSCALL && proc_fds(proc)[fd].in_use &&
-                           proc_fds(proc)[fd].fd_type == FD_TYPE_PIPE_WRITE) {
+                } else if (fde && fde->fd_type == FD_TYPE_PIPE_WRITE) {
                     FD_SET_BIT(fd, &outw);
                     n++;
                 }
             }
         }
         if (n > 0) {
+            sel_ret = n;
             if (readfds && copy_to_user(readfds, &outr, sizeof(outr)) != 0)
-                return -EFAULT;
-            if (writefds && copy_to_user(writefds, &outw, sizeof(outw)) != 0)
-                return -EFAULT;
-            return n;
+                sel_ret = -EFAULT;
+            else if (writefds && copy_to_user(writefds, &outw, sizeof(outw)) != 0)
+                sel_ret = -EFAULT;
+            goto sel_out;
         }
         if (zero_to || sys_wait_expired_us(deadline))
             break;
-        if (proc_kill_pending(get_current_process()))
-            return -EINTR;
+        if (proc_kill_pending(get_current_process())) {
+            sel_ret = -EINTR;
+            goto sel_out;
+        }
         sys_wait_step_us(deadline);
     }
     /* timeout: Linux clears the sets */
+    sel_ret = 0;
     if (readfds && copy_to_user(readfds, &outr, sizeof(outr)) != 0)
-        return -EFAULT;
-    if (writefds && copy_to_user(writefds, &outw, sizeof(outw)) != 0)
-        return -EFAULT;
-    return 0;
+        sel_ret = -EFAULT;
+    else if (writefds && copy_to_user(writefds, &outw, sizeof(outw)) != 0)
+        sel_ret = -EFAULT;
+sel_out:
+    for (int fd = 0; fd < sel_lim; fd++)
+        if (sel_have[fd]) fd_put(&sel_pin[fd]);
+    return sel_ret;
 }
 
 static int sys_poll_impl(pollfd_t *fds, unsigned int nfds, int timeout_ms, bool kbuf);
@@ -4448,6 +4497,9 @@ void kpoll_wait_us(uint32_t snap, uint64_t dl_us, uint64_t tmr_us) {
 }
 
 static int sys_poll_impl(pollfd_t *fds, unsigned int nfds, int timeout_ms, bool kbuf) {
+    file_descriptor_t poll_pin[MAX_OPEN_FILES_SYSCALL];
+    uint8_t poll_have[MAX_OPEN_FILES_SYSCALL];
+    memset(poll_have, 0, sizeof(poll_have));
     syscall_uaccess_ensure_user_cr3();
     if (nfds > 1024)                    /* c18: RLIMIT_NOFILE default (was 64) */
         return -EINVAL;
@@ -4476,6 +4528,13 @@ static int sys_poll_impl(pollfd_t *fds, unsigned int nfds, int timeout_ms, bool 
     }
 
     process_t *proc = get_current_process();
+    for (unsigned i = 0; i < nfds; i++) {
+        int fd = kfds[i].fd;
+        if (fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL || poll_have[fd])
+            continue;
+        if (fd_get(proc, fd, &poll_pin[fd]) == 0)
+            poll_have[fd] = 1;
+    }
     /* Always evaluate readiness at least once. timeout==0 must not skip the
      * check (ktime_deadline_ms(0)==now makes while(!expired) never enter). */
     for (;;) {
@@ -4488,15 +4547,15 @@ static int sys_poll_impl(pollfd_t *fds, unsigned int nfds, int timeout_ms, bool 
             int fd = kfds[i].fd;
             if (fd < 0)
                 continue;
-            bool open = fd < MAX_OPEN_FILES_SYSCALL && proc_fds(proc)[fd].in_use;
+            bool open = fd < MAX_OPEN_FILES_SYSCALL && poll_have[fd];
             if (!open && fd > 2) {
                 kfds[i].revents = POLLNVAL;    /* c18: Linux reports closed fds */
                 cnt++;
                 continue;
             }
             if (open)
-                kfds[i].revents = poll_eval_obj(proc, fd, proc_fds(proc)[fd].fd_type,
-                                                proc_fds(proc)[fd].file_handle,
+                kfds[i].revents = poll_eval_obj(proc, fd, poll_pin[fd].fd_type,
+                                                poll_pin[fd].file_handle,
                                                 kfds[i].events, &hint);
             else
                 kfds[i].revents = poll_eval_obj(proc, fd, FD_TYPE_FILE, NULL,
@@ -4510,7 +4569,7 @@ static int sys_poll_impl(pollfd_t *fds, unsigned int nfds, int timeout_ms, bool 
             for (unsigned j = 0; j < nfds; j++)
                 serial_printf("lxt:  poll fd %d type %d ev %x rev %x c=%d\n", kfds[j].fd,
                               (kfds[j].fd >= 0 && kfds[j].fd < MAX_OPEN_FILES_SYSCALL &&
-                               proc_fds(proc)[kfds[j].fd].in_use) ? proc_fds(proc)[kfds[j].fd].fd_type : -1,
+                               poll_have[kfds[j].fd]) ? poll_pin[kfds[j].fd].fd_type : -1,
                               kfds[j].events, kfds[j].revents, cnt);
         }
         if (cnt > 0) {
@@ -4552,6 +4611,8 @@ static int sys_poll_impl(pollfd_t *fds, unsigned int nfds, int timeout_ms, bool 
     if (nfds > 0 && poll_copy_out(fds, kfds, nfds, kbuf) != 0)
         ret = -EFAULT;
 out:
+    for (int _pi = 0; _pi < MAX_OPEN_FILES_SYSCALL; _pi++)
+        if (poll_have[_pi]) fd_put(&poll_pin[_pi]);
     if (kfds != kfds_stack)
         kfree(kfds);
     return ret;
@@ -4586,16 +4647,21 @@ int sys_chmod(const char *pathname, mode_t mode) {
 
 int sys_fchmod(int fd, mode_t mode) {
     process_t *proc = get_current_process();
-    if (fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL || !proc_fds(proc)[fd].in_use)
+    file_descriptor_t fde;
+    if (fd_get(proc, fd, &fde) < 0)
         return -EBADF;
-    if (proc_fds(proc)[fd].fd_type != FD_TYPE_VFS || proc_fds(proc)[fd].vfs_fd < 0)
+    if (fde.fd_type != FD_TYPE_VFS || fde.vfs_fd < 0) {
+        fd_put(&fde);
         return -ENODEV;
+    }
     char path[VFS_MAX_PATH];
-    if (vfs_fd_get_path(proc_fds(proc)[fd].vfs_fd, path, sizeof(path)) != 0)
+    if (vfs_fd_get_path(fde.vfs_fd, path, sizeof(path)) != 0) {
+        fd_put(&fde);
         return -EIO;
-    if (perm_chmod(path, (uint16_t)(mode & 0777)) != 0)
-        return -EACCES;
-    return 0;
+    }
+    int r = perm_chmod(path, (uint16_t)(mode & 0777)) != 0 ? -EACCES : 0;
+    fd_put(&fde);
+    return r;
 }
 
 int sys_rename(const char *oldpath, const char *newpath) {
@@ -4988,17 +5054,22 @@ int sys_fstat(int fd, stat_t *statbuf) {
     process_t *proc = get_current_process();
     if (!statbuf || !access_ok_user_range((uint64_t)statbuf, sizeof(stat_t)))
         return -EFAULT;
-    if (fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL || !proc_fds(proc)[fd].in_use)
+    file_descriptor_t fde;
+    if (fd_get(proc, fd, &fde) < 0)
         return -EBADF;
 
     stat_t st;
-    if (proc_fds(proc)[fd].fd_type == FD_TYPE_VFS && proc_fds(proc)[fd].vfs_fd >= 0) {
+    if (fde.fd_type == FD_TYPE_VFS && fde.vfs_fd >= 0) {
         char path[VFS_MAX_PATH];
-        if (vfs_fd_get_path(proc_fds(proc)[fd].vfs_fd, path, sizeof(path)) != 0)
+        if (vfs_fd_get_path(fde.vfs_fd, path, sizeof(path)) != 0) {
+            fd_put(&fde);
             return -EIO;
+        }
         int r = stat_vfs_path(path, &st);
-        if (r != 0)
+        if (r != 0) {
+            fd_put(&fde);
             return r;
+        }
     } else {
         memset(&st, 0, sizeof(st));
         st.st_mode = S_IFCHR | 0666;
@@ -5006,6 +5077,7 @@ int sys_fstat(int fd, stat_t *statbuf) {
         st.st_blksize = 1024;
     }
 
+    fd_put(&fde);
     if (copy_to_user(statbuf, &st, sizeof(st)) != 0)
         return -EFAULT;
     return 0;
@@ -5220,14 +5292,19 @@ int sys_dup(int oldfd) {
     }
 
     if (!proc->files) return -EMFILE;
+    uint32_t *spare = fd_refcount_create();
+    if (!spare)
+        return -ENOMEM;
     uint64_t fl = files_lock(proc->files);
     if (oldfd < 0 || oldfd >= MAX_OPEN_FILES_SYSCALL || !proc_fds(proc)[oldfd].in_use) {
         files_unlock(proc->files, fl);
+        kfree(spare);
         return -EBADF;
     }
     int newfd = allocate_fd_locked(proc);
     if (newfd < 0) {
         files_unlock(proc->files, fl);
+        kfree(spare);
         return -EMFILE;
     }
 
@@ -5237,18 +5314,15 @@ int sys_dup(int oldfd) {
     if (proc_fds(proc)[newfd].ref_count) {
         (*proc_fds(proc)[newfd].ref_count)++;
     } else {
-        proc_fds(proc)[newfd].ref_count = fd_refcount_create();
-        if (!proc_fds(proc)[newfd].ref_count) {
-            free_fd_locked(proc, newfd);
-            files_unlock(proc->files, fl);
-            return -ENOMEM;
-        }
+        proc_fds(proc)[newfd].ref_count = spare;
+        spare = NULL;
     }
     if (proc_fds(proc)[newfd].fd_type == FD_TYPE_PIPE_READ)
         pipe_fork_dup_reader((pipe_t *)proc_fds(proc)[newfd].file_handle);
     else if (proc_fds(proc)[newfd].fd_type == FD_TYPE_PIPE_WRITE)
         pipe_fork_dup_writer((pipe_t *)proc_fds(proc)[newfd].file_handle);
     files_unlock(proc->files, fl);
+    if (spare) kfree(spare);
     return newfd;
 }
 
@@ -5276,9 +5350,13 @@ int sys_dup2(int oldfd, int newfd) {
     }
 
     if (!proc->files) return -EBADF;
+    uint32_t *spare = fd_refcount_create();
+    if (!spare)
+        return -ENOMEM;
     uint64_t fl = files_lock(proc->files);
     if (oldfd < 0 || oldfd >= MAX_OPEN_FILES_SYSCALL || !proc_fds(proc)[oldfd].in_use) {
         files_unlock(proc->files, fl);
+        kfree(spare);
         return -EBADF;
     }
     file_descriptor_t stale;
@@ -5295,19 +5373,15 @@ int sys_dup2(int oldfd, int newfd) {
     if (proc_fds(proc)[newfd].ref_count) {
         (*proc_fds(proc)[newfd].ref_count)++;
     } else {
-        proc_fds(proc)[newfd].ref_count = fd_refcount_create();
-        if (!proc_fds(proc)[newfd].ref_count) {
-            free_fd_locked(proc, newfd);
-            files_unlock(proc->files, fl);
-            if (have_stale) fd_release_object(&stale);
-            return -ENOMEM;
-        }
+        proc_fds(proc)[newfd].ref_count = spare;
+        spare = NULL;
     }
     if (proc_fds(proc)[newfd].fd_type == FD_TYPE_PIPE_READ)
         pipe_fork_dup_reader((pipe_t *)proc_fds(proc)[newfd].file_handle);
     else if (proc_fds(proc)[newfd].fd_type == FD_TYPE_PIPE_WRITE)
         pipe_fork_dup_writer((pipe_t *)proc_fds(proc)[newfd].file_handle);
     files_unlock(proc->files, fl);
+    if (spare) kfree(spare);
     if (have_stale) fd_release_object(&stale);
     return newfd;
 }
@@ -5331,10 +5405,19 @@ int sys_pipe(int pipefd[2]) {
         pipe_destroy(p);
         return -EMFILE;
     }
+    uint32_t *rc_r = fd_refcount_create();
+    uint32_t *rc_w = fd_refcount_create();
+    if (!rc_r || !rc_w) {
+        if (rc_r) kfree(rc_r);
+        if (rc_w) kfree(rc_w);
+        pipe_destroy(p);
+        return -ENOMEM;
+    }
     uint64_t fl = files_lock(proc->files);
     int read_fd = allocate_fd_locked(proc);
     if (read_fd < 0) {
         files_unlock(proc->files, fl);
+        kfree(rc_r); kfree(rc_w);
         pipe_destroy(p);
         return -EMFILE;
     }
@@ -5342,6 +5425,7 @@ int sys_pipe(int pipefd[2]) {
     if (write_fd < 0) {
         free_fd_locked(proc, read_fd);
         files_unlock(proc->files, fl);
+        kfree(rc_r); kfree(rc_w);
         pipe_destroy(p);
         return -EMFILE;
     }
@@ -5354,21 +5438,8 @@ int sys_pipe(int pipefd[2]) {
     proc_fds(proc)[write_fd].fd_type = FD_TYPE_PIPE_WRITE;
     proc_fds(proc)[read_fd].file_handle = p;
     proc_fds(proc)[write_fd].file_handle = p;
-    proc_fds(proc)[read_fd].ref_count = fd_refcount_create();
-    proc_fds(proc)[write_fd].ref_count = fd_refcount_create();
-    if (!proc_fds(proc)[read_fd].ref_count || !proc_fds(proc)[write_fd].ref_count) {
-        if (proc_fds(proc)[read_fd].ref_count) {
-            kfree(proc_fds(proc)[read_fd].ref_count);
-        }
-        if (proc_fds(proc)[write_fd].ref_count) {
-            kfree(proc_fds(proc)[write_fd].ref_count);
-        }
-        free_fd_locked(proc, read_fd);
-        free_fd_locked(proc, write_fd);
-        files_unlock(proc->files, fl);
-        pipe_destroy(p);
-        return -ENOMEM;
-    }
+    proc_fds(proc)[read_fd].ref_count = rc_r;
+    proc_fds(proc)[write_fd].ref_count = rc_w;
     files_unlock(proc->files, fl);
 
     int out[2] = { read_fd, write_fd };
@@ -5391,9 +5462,17 @@ int sys_fcntl(int fd, int cmd, int arg) {
     if (!proc || !proc->files || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL)
         return -EBADF;
 
+    uint32_t *spare = NULL;
+    if (cmd == F_DUPFD || cmd == 1030) {
+        spare = fd_refcount_create();
+        if (!spare)
+            return -ENOMEM;
+    }
+
     uint64_t fl = files_lock(proc->files);
     if (!proc_fds(proc)[fd].in_use) {
         files_unlock(proc->files, fl);
+        if (spare) kfree(spare);
         return -EBADF;
     }
 
@@ -5403,6 +5482,7 @@ int sys_fcntl(int fd, int cmd, int arg) {
             int minfd = arg;
             if (minfd < 0) {
                 files_unlock(proc->files, fl);
+                if (spare) kfree(spare);
                 return -EINVAL;
             }
             if (minfd < 3 && !proc->linux_abi)
@@ -5410,6 +5490,7 @@ int sys_fcntl(int fd, int cmd, int arg) {
             int newfd = allocate_fd_from_locked(proc, minfd);
             if (newfd < 0) {
                 files_unlock(proc->files, fl);
+                if (spare) kfree(spare);
                 return -EMFILE;
             }
             memcpy(&proc_fds(proc)[newfd], &proc_fds(proc)[fd], sizeof(file_descriptor_t));
@@ -5418,18 +5499,15 @@ int sys_fcntl(int fd, int cmd, int arg) {
             if (proc_fds(proc)[newfd].ref_count)
                 (*proc_fds(proc)[newfd].ref_count)++;
             else {
-                proc_fds(proc)[newfd].ref_count = fd_refcount_create();
-                if (!proc_fds(proc)[newfd].ref_count) {
-                    free_fd_locked(proc, newfd);
-                    files_unlock(proc->files, fl);
-                    return -ENOMEM;
-                }
+                proc_fds(proc)[newfd].ref_count = spare;
+                spare = NULL;
             }
             if (proc_fds(proc)[newfd].fd_type == FD_TYPE_PIPE_READ)
                 pipe_fork_dup_reader((pipe_t *)proc_fds(proc)[newfd].file_handle);
             else if (proc_fds(proc)[newfd].fd_type == FD_TYPE_PIPE_WRITE)
                 pipe_fork_dup_writer((pipe_t *)proc_fds(proc)[newfd].file_handle);
             files_unlock(proc->files, fl);
+            if (spare) kfree(spare);
             return newfd;
         }
 
@@ -5468,27 +5546,30 @@ int sys_fcntl(int fd, int cmd, int arg) {
  */
 int sys_ioctl(int fd, unsigned long request, void *arg) {
     process_t *proc = get_current_process();
-
-    // Security: Validate file descriptor bounds
-    if (fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL || !proc_fds(proc)[fd].in_use) {
+    file_descriptor_t fde;
+    if (fd_get(proc, fd, &fde) < 0)
         return -EBADF;
-    }
 
     /* VFS-backed fds (e.g. dev dri nodes): ioctl with user-buffered arg */
-    if (proc_fds(proc)[fd].fd_type == FD_TYPE_VFS && proc_fds(proc)[fd].vfs_fd >= 0) {
+    if (fde.fd_type == FD_TYPE_VFS && fde.vfs_fd >= 0) {
         unsigned long sz = _IOC_SIZE(request);
-        if (sz > 16384)
+        if (sz > 16384) {
+            fd_put(&fde);
             return -(int64_t)EINVAL;
+        }
 
         void *karg = NULL;
         if (sz > 0) {
             karg = kalloc(sz);
-            if (!karg)
+            if (!karg) {
+                fd_put(&fde);
                 return -(int64_t)ENOMEM;
+            }
             unsigned dir = _IOC_DIR(request);
             if (dir & _IOC_WRITE) {
                 if (!arg || copy_from_user(karg, arg, sz) != 0) {
                     kfree(karg);
+                    fd_put(&fde);
                     return -(int64_t)EFAULT;
                 }
             } else {
@@ -5496,21 +5577,24 @@ int sys_ioctl(int fd, unsigned long request, void *arg) {
             }
         }
 
-        int ret = vfs_ioctl(proc_fds(proc)[fd].vfs_fd, request, karg);
+        int ret = vfs_ioctl(fde.vfs_fd, request, karg);
 
         if (ret == 0 && karg && sz > 0 && (_IOC_DIR(request) & _IOC_READ) && arg) {
             if (copy_to_user(arg, karg, sz) != 0) {
                 kfree(karg);
+                fd_put(&fde);
                 return -(int64_t)EFAULT;
             }
         }
         if (karg)
             kfree(karg);
+        fd_put(&fde);
         return ret;
     }
 
     // Security: Validate request bounds to prevent ioctl attacks
     if (request > 0xFFFF) {
+        fd_put(&fde);
         return -EINVAL;
     }
 
@@ -5519,14 +5603,14 @@ int sys_ioctl(int fd, unsigned long request, void *arg) {
             // Get number of bytes available to read
             if (arg) {
                 int value = 0;
-                if (fd >= 0 && fd < MAX_OPEN_FILES_SYSCALL && proc_fds(proc)[fd].in_use &&
-                    proc_fds(proc)[fd].fd_type == FD_TYPE_PIPE_READ && proc_fds(proc)[fd].file_handle)
-                    value = (int)pipe_available((pipe_t *)proc_fds(proc)[fd].file_handle);
-                if (copy_to_user(arg, &value, sizeof(value)) != 0) {
+                if (fde.fd_type == FD_TYPE_PIPE_READ && fde.file_handle)
+                    value = (int)pipe_available((pipe_t *)fde.file_handle);
+                fd_put(&fde);
+                if (copy_to_user(arg, &value, sizeof(value)) != 0)
                     return -EFAULT;
-                }
                 return 0;
             }
+            fd_put(&fde);
             return -EFAULT;
 
         case FIONBIO:
@@ -5534,18 +5618,27 @@ int sys_ioctl(int fd, unsigned long request, void *arg) {
             if (arg) {
                 int nonblock = 0;
                 if (copy_from_user(&nonblock, arg, sizeof(nonblock)) != 0) {
+                    fd_put(&fde);
                     return -EFAULT;
                 }
-                if (nonblock) {
-                    proc_fds(proc)[fd].flags |= O_NONBLOCK;
-                } else {
-                    proc_fds(proc)[fd].flags &= ~O_NONBLOCK;
+                uint64_t fl = files_lock(proc->files);
+                file_descriptor_t *slot = &proc_fds(proc)[fd];
+                if (slot->in_use && slot->file_handle == fde.file_handle &&
+                    slot->fd_type == fde.fd_type) {
+                    if (nonblock)
+                        slot->flags |= O_NONBLOCK;
+                    else
+                        slot->flags &= ~O_NONBLOCK;
                 }
+                files_unlock(proc->files, fl);
+                fd_put(&fde);
                 return 0;
             }
+            fd_put(&fde);
             return -EFAULT;
 
         default:
+            fd_put(&fde);
             return -ENOTTY;  // Unsupported ioctl
     }
 }
@@ -5637,27 +5730,36 @@ void proc_raise_sigpipe(process_t *proc) {
 int fd_flight_get(process_t *proc, int fd, file_descriptor_t *out) {
     if (!proc || !proc->files || fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL)
         return -EBADF;
-    uint64_t fl = files_lock(proc->files);
-    if (!proc_fds(proc)[fd].in_use) {
-        files_unlock(proc->files, fl);
-        return -EBADF;
-    }
-    if (!proc_fds(proc)[fd].ref_count) {
-        proc_fds(proc)[fd].ref_count = fd_refcount_create();
-        if (!proc_fds(proc)[fd].ref_count) {
+    uint32_t *fresh = NULL;
+    for (;;) {
+        uint64_t fl = files_lock(proc->files);
+        if (!proc_fds(proc)[fd].in_use) {
             files_unlock(proc->files, fl);
-            return -ENOMEM;
+            if (fresh) kfree(fresh);
+            return -EBADF;
         }
+        if (!proc_fds(proc)[fd].ref_count) {
+            if (!fresh) {
+                files_unlock(proc->files, fl);
+                fresh = fd_refcount_create();
+                if (!fresh)
+                    return -ENOMEM;
+                continue;
+            }
+            proc_fds(proc)[fd].ref_count = fresh;
+            fresh = NULL;
+        }
+        __sync_add_and_fetch(proc_fds(proc)[fd].ref_count, 1);
+        memcpy(out, &proc_fds(proc)[fd], sizeof(*out));
+        out->cloexec = false;
+        if (out->fd_type == FD_TYPE_PIPE_READ)
+            pipe_fork_dup_reader((pipe_t *)out->file_handle);
+        else if (out->fd_type == FD_TYPE_PIPE_WRITE)
+            pipe_fork_dup_writer((pipe_t *)out->file_handle);
+        files_unlock(proc->files, fl);
+        if (fresh) kfree(fresh);
+        return 0;
     }
-    __sync_add_and_fetch(proc_fds(proc)[fd].ref_count, 1);
-    memcpy(out, &proc_fds(proc)[fd], sizeof(*out));
-    out->cloexec = false;
-    if (out->fd_type == FD_TYPE_PIPE_READ)
-        pipe_fork_dup_reader((pipe_t *)out->file_handle);
-    else if (out->fd_type == FD_TYPE_PIPE_WRITE)
-        pipe_fork_dup_writer((pipe_t *)out->file_handle);
-    files_unlock(proc->files, fl);
-    return 0;
 }
 
 /* Install an in-flight descriptor into proc (lowest free slot). */

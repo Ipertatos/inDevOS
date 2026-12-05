@@ -421,9 +421,11 @@ static bool lx_ep_byh_type(uint8_t ty) {
 }
 /* fd-table items: still the same object in p's table? */
 static bool lx_ep_valid(process_t *p, const lx_epitem_t *e) {
-    if (e->fd < 0 || e->fd >= MAX_OPEN_FILES_SYSCALL) return false;
-    const file_descriptor_t *f = &proc_fds(p)[e->fd];
-    return f->in_use && f->file_handle == e->key && f->fd_type == e->type;
+    file_descriptor_t fde;
+    if (e->fd < 0 || fd_get(p, e->fd, &fde) < 0) return false;
+    if (e->fd < 0 || e->fd >= MAX_OPEN_FILES_SYSCALL) { fd_put(&fde); return false; }
+    const file_descriptor_t *f = &fde;
+    { fd_put(&fde); return f->in_use && f->file_handle == e->key && f->fd_type == e->type; }
 }
 static bool lx_ep_gone(process_t *p, const lx_epitem_t *e) {
     if (!e->byh) return !lx_ep_valid(p, e);
@@ -542,27 +544,35 @@ static int lx_ep_find(lx_epoll_t *ep, long fd, void *key, uint8_t ty) {
     return -1;
 }
 static long lx_epoll_ctl(process_t *p, long epfd, long op, long fd, const void *uev) {
+    file_descriptor_t epin, fpin;
+    int gep = fd_get(p, (int)epfd, &epin);
+    int gfd = fd_get(p, (int)fd, &fpin);
+    if (gep < 0 || gfd < 0) {
+        if (gep == 0) fd_put(&epin);
+        if (gfd == 0) fd_put(&fpin);
+        return -EBADF;
+    }
     long err = 0;
     lx_epoll_t *ep = lx_ep_get(p, epfd, &err);
-    if (!ep) return err;
-    if (fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL || !proc_fds(p)[fd].in_use) return -EBADF;
-    uint8_t ty = proc_fds(p)[fd].fd_type;
-    void *key = proc_fds(p)[fd].file_handle;
+    if (!ep) { fd_put(&fpin); fd_put(&epin); return err; }
+    if (fd < 0 || fd >= MAX_OPEN_FILES_SYSCALL || !proc_fds(p)[fd].in_use) { fd_put(&fpin); fd_put(&epin); return -EBADF; }
+    uint8_t ty = fpin.fd_type;
+    void *key = fpin.file_handle;
     if (ty == FD_TYPE_VFS || ty == FD_TYPE_VFS_DIR ||
         (ty == FD_TYPE_FILE && !(fd <= 2 && key == NULL)))
-        return -EPERM;                                    /* Linux: regular files/dirs */
+        { fd_put(&fpin); fd_put(&epin); return -EPERM; }                                    /* Linux: regular files/dirs */
     lx_epoll_event_t ev = {0, 0};
     if (op == 1 || op == 3) {
-        if (!uev) return -EFAULT;
-        if (lx_get(&ev, uev, sizeof(ev))) return -EFAULT;
+        if (!uev) { fd_put(&fpin); fd_put(&epin); return -EFAULT; }
+        if (lx_get(&ev, uev, sizeof(ev))) { fd_put(&fpin); fd_put(&epin); return -EFAULT; }
     } else if (op != 2) {
-        return -EINVAL;
+        { fd_put(&fpin); fd_put(&epin); return -EINVAL; }
     }
-    if (fd == epfd) return -EINVAL;
+    if (fd == epfd) { fd_put(&fpin); fd_put(&epin); return -EINVAL; }
     if (op != 2 && (ev.events & LX_EPOLLEXCLUSIVE)) {
         /* Linux: EXCLUSIVE only on ADD, never with ONESHOT or on an epoll fd */
         const uint32_t ok = 0x1 | 0x4 | 0x8 | 0x10 | LX_EPOLLWAKEUP | LX_EPOLLET | LX_EPOLLEXCLUSIVE;
-        if (op == 3 || ty == FD_TYPE_EPOLL || (ev.events & ~ok)) return -EINVAL;
+        if (op == 3 || ty == FD_TYPE_EPOLL || (ev.events & ~ok)) { fd_put(&fpin); fd_put(&epin); return -EINVAL; }
     }
     bool nested = (ty == FD_TYPE_EPOLL && op == 1);
     if (nested) {
@@ -574,7 +584,7 @@ static long lx_epoll_ctl(process_t *p, long epfd, long op, long fd, const void *
         int up = down >= 1000 ? 0 : lx_ep_up(ep, 0);
         if (down >= 1000 || down + up > LX_EP_MAX_NEST) {
             lx_ep_unmx(&lx_ep_all_lock);
-            return -ELOOP;
+            { fd_put(&fpin); fd_put(&epin); return -ELOOP; }
         }
     }
     long r = 0;
@@ -620,7 +630,7 @@ static long lx_epoll_ctl(process_t *p, long epfd, long op, long fd, const void *
     lx_ep_unmx(&ep->lock);
     if (nested) lx_ep_unmx(&lx_ep_all_lock);
     if (r == 0 && op != 2) kpoll_wake();   /* another thread may wait on ep */
-    return r;
+    { fd_put(&fpin); fd_put(&epin); return r; }
 }
 /* Per-object I/O counters for EPOLLET on objects without exact edge
  * generations (TCP/UDP sockets, ttys, signalfd, ...): bumped by every
@@ -729,12 +739,14 @@ short lx_epoll_poll(void *h, process_t *proc, short events, kpoll_hint_t *hint) 
     return lx_ep_scan(proc, (lx_epoll_t *)h, NULL, 0, hint, 1, false) ? POLLIN : 0;
 }
 static long lx_epoll_wait(process_t *p, long epfd, void *uevs, long maxevents, int timeout_ms) {
+    file_descriptor_t fde;
+    if (fd_get(p, (int)(epfd), &fde) < 0) return -EBADF;
     long err = 0;
     lx_epoll_t *ep = lx_ep_get(p, epfd, &err);
-    if (!ep) return err;
-    if (maxevents <= 0 || maxevents > 0x7fffffff / (long)sizeof(lx_epoll_event_t)) return -EINVAL;
+    if (!ep) { fd_put(&fde); return err; }
+    if (maxevents <= 0 || maxevents > 0x7fffffff / (long)sizeof(lx_epoll_event_t)) { fd_put(&fde); return -EINVAL; }
     if (!uevs || !access_ok_user_range((uint64_t)uevs, (uint64_t)maxevents * sizeof(lx_epoll_event_t)))
-        return -EFAULT;
+        { fd_put(&fde); return -EFAULT; }
     extern bool     proc_signal_interrupts(process_t *);
     extern uint64_t sys_wait_deadline_us(uint64_t);
     extern bool     sys_wait_expired_us(uint64_t);
@@ -767,7 +779,7 @@ static long lx_epoll_wait(process_t *p, long epfd, void *uevs, long maxevents, i
         else kpoll_wait_us(snap, dl, hint.next_us);
     }
     if (kev != kst) kfree(kev);
-    return ret;
+    { fd_put(&fde); return ret; }
 }
 
 #define FD_TYPE_TIMERFD  14
@@ -1270,14 +1282,19 @@ static long lx_stat_path(const char *abspath, void *ubuf) {
 
 /* Path of an fd for fchmod/fchown: 0 ok, 1 = not a file (accept), -EBADF. */
 static long lx_fd_path(process_t *p, long fd, char *out, size_t outsz) {
-    if (!lx_fd_ok(p, fd)) return -EBADF;
-    file_descriptor_t *f = &proc_fds(p)[fd];
+    file_descriptor_t fde;
+    if (fd_get(p, (int)fd, &fde) < 0) return -EBADF;
+    file_descriptor_t *f = &fde;
     if (f->fd_type == FD_TYPE_VFS_DIR && f->file_handle) {
         kstrncpy(out, (const char *)f->file_handle, outsz);
+        fd_put(&fde);
         return 0;
     }
-    if (f->fd_type == FD_TYPE_VFS && vfs_fd_get_path(f->vfs_fd, out, outsz) >= 0)
+    if (f->fd_type == FD_TYPE_VFS && vfs_fd_get_path(f->vfs_fd, out, outsz) >= 0) {
+        fd_put(&fde);
         return 0;
+    }
+    fd_put(&fde);
     return 1;
 }
 
@@ -1290,9 +1307,9 @@ static long lx_store_times(const char *path, bool sa, int64_t at, bool sm, int64
 }
 
 static long lx_fstat(process_t *p, long fd, void *ubuf) {
-    if (!lx_fd_ok(p, fd))
-        return -EBADF;
-    file_descriptor_t *f = &proc_fds(p)[fd];
+    file_descriptor_t fde;
+    if (fd_get(p, (int)(fd), &fde) < 0) return -EBADF;
+    file_descriptor_t *f = &fde;
     stat_t st;
     memset(&st, 0, sizeof(st));
     if (f->fd_type == FD_TYPE_DEV_FB) {
@@ -1302,7 +1319,7 @@ static long lx_fstat(process_t *p, long fd, void *ubuf) {
         st.st_rdev = (29u << 8) | 0;            /* fb0 = 29,0 */
         lx_stat_t ls;
         lx_fill_stat(&ls, &st);
-        return lx_put(ubuf, &ls, sizeof(ls));
+        { fd_put(&fde); return lx_put(ubuf, &ls, sizeof(ls)); }
     }
     if (f->fd_type == FD_TYPE_DEV_INPUT) {
         st.st_mode = 0660 | S_IFCHR;
@@ -1312,7 +1329,7 @@ static long lx_fstat(process_t *p, long fd, void *ubuf) {
         st.st_ino = 0x10000 + st.st_rdev;
         lx_stat_t ls;
         lx_fill_stat(&ls, &st);
-        return lx_put(ubuf, &ls, sizeof(ls));
+        { fd_put(&fde); return lx_put(ubuf, &ls, sizeof(ls)); }
     }
     if (f->fd_type == FD_TYPE_DEV_WM) {
         st.st_mode = 0666 | S_IFCHR;
@@ -1322,7 +1339,7 @@ static long lx_fstat(process_t *p, long fd, void *ubuf) {
         st.st_ino = 0x10000 + st.st_rdev;
         lx_stat_t ls;
         lx_fill_stat(&ls, &st);
-        return lx_put(ubuf, &ls, sizeof(ls));
+        { fd_put(&fde); return lx_put(ubuf, &ls, sizeof(ls)); }
     }
     if (f->fd_type == FD_TYPE_DEV_UINPUT) {
         st.st_mode = 0660 | S_IFCHR;
@@ -1332,7 +1349,7 @@ static long lx_fstat(process_t *p, long fd, void *ubuf) {
         st.st_ino = 0x10000 + st.st_rdev;
         lx_stat_t ls;
         lx_fill_stat(&ls, &st);
-        return lx_put(ubuf, &ls, sizeof(ls));
+        { fd_put(&fde); return lx_put(ubuf, &ls, sizeof(ls)); }
     }
     if (f->fd_type == FD_TYPE_DEV_NULL || f->fd_type == FD_TYPE_DEV_TTY) {
         st.st_mode = (f->fd_type == FD_TYPE_DEV_NULL ? 0666 : 0622) | S_IFCHR;
@@ -1343,14 +1360,14 @@ static long lx_fstat(process_t *p, long fd, void *ubuf) {
             st.st_rdev = f->file_handle == LX_NULLTAG_ZERO ? 0x105 : 0x109;   /* 1,5 / 1,9 */
         lx_stat_t ls;
         lx_fill_stat(&ls, &st);
-        return lx_put(ubuf, &ls, sizeof(ls));
+        { fd_put(&fde); return lx_put(ubuf, &ls, sizeof(ls)); }
     }
     if (f->fd_type == FD_TYPE_VFS && f->vfs_fd >= 0) {
         char path[VFS_MAX_PATH];
         if (vfs_fd_get_path(f->vfs_fd, path, sizeof(path)) != 0)
-            return -EIO;
+            { fd_put(&fde); return -EIO; }
         if (syscall_stat_abspath(path, &st) != 0)
-            return -EIO;
+            { fd_put(&fde); return -EIO; }
     } else if (f->fd_type == FD_TYPE_VFS_DIR && f->file_handle) {
         if (syscall_stat_abspath((const char *)f->file_handle, &st) != 0) {
             st.st_mode = S_IFDIR | 0755;
@@ -1372,7 +1389,7 @@ static long lx_fstat(process_t *p, long fd, void *ubuf) {
     st.st_nlink = 1;
     lx_stat_t ls;
     lx_fill_stat(&ls, &st);
-    return lx_put(ubuf, &ls, sizeof(ls));
+    { fd_put(&fde); return lx_put(ubuf, &ls, sizeof(ls)); }
 }
 
 /* Mirror Linux stdout/stderr to serial (first few KB per process). */
@@ -1799,9 +1816,10 @@ static int lx_dev_augment(const char *path, vfs_dirent_t *ents, int total, int c
 }
 
 static long lx_getdents64(process_t *p, long fd, void *udirp, size_t count) {
-    if (!lx_fd_ok(p, fd)) return -EBADF;
-    file_descriptor_t *f = &proc_fds(p)[fd];
-    if (f->fd_type != FD_TYPE_VFS_DIR || !f->file_handle) return -ENOTDIR;
+    file_descriptor_t fde;
+    if (fd_get(p, (int)(fd), &fde) < 0) return -EBADF;
+    file_descriptor_t *f = &fde;
+    if (f->fd_type != FD_TYPE_VFS_DIR || !f->file_handle) { fd_put(&fde); return -ENOTDIR; }
     if (count > 65536) count = 65536;
 
     /* the smallest record is 24 bytes: never fetch more entries than fit */
@@ -1812,11 +1830,11 @@ static long lx_getdents64(process_t *p, long fd, void *udirp, size_t count) {
     if (!ents || !kbuf) {
         if (ents) kfree(ents);
         if (kbuf) kfree(kbuf);
-        return -ENOMEM;
+        { fd_put(&fde); return -ENOMEM; }
     }
     uint32_t pos0 = f->position;
     int got = vfs_dircache_read(f->file_handle, (const char *)f->file_handle, pos0, ents, want, lx_dev_augment, 24);
-    if (got < 0) { kfree(ents); kfree(kbuf); return got == -ENOMEM ? -ENOMEM : -EIO; }
+    if (got < 0) { kfree(ents); kfree(kbuf); { fd_put(&fde); return got == -ENOMEM ? -ENOMEM : -EIO; } }
     uint32_t total = pos0 + (uint32_t)got;
 
     uint32_t pos = pos0;
@@ -1853,22 +1871,33 @@ static long lx_getdents64(process_t *p, long fd, void *udirp, size_t count) {
     }
     kfree(ents);
     kfree(kbuf);
-    return r;
+    if (r >= 0)
+        fd_commit_pos(p, (int)fd, f);
+    { fd_put(&fde); return r; }
 }
 
 static long lx_lseek(process_t *p, long fd, int64_t off, long whence) {
-    if (!lx_fd_ok(p, fd)) return -EBADF;
-    file_descriptor_t *f = &proc_fds(p)[fd];
-    if (f->fd_type == FD_TYPE_DEV_FB)
-        return fbdev_lseek(&f->position, off, whence);
-    if (f->fd_type == FD_TYPE_VFS_DIR) {         /* rewinddir / seekdir */
-        if (whence == SEEK_SET && off >= 0) { f->position = (uint32_t)off; return off; }
-        if (whence == SEEK_CUR && off == 0) return f->position;
-        return -EINVAL;
+    file_descriptor_t fde;
+    if (fd_get(p, (int)(fd), &fde) < 0) return -EBADF;
+    file_descriptor_t *f = &fde;
+    if (f->fd_type == FD_TYPE_DEV_FB) {
+        long lr = fbdev_lseek(&f->position, off, whence);
+        if (lr >= 0)
+            fd_commit_pos(p, (int)fd, f);
+        { fd_put(&fde); return lr; }
     }
-    if (f->fd_type != FD_TYPE_VFS) return -ESPIPE;
-    if (whence < 0 || whence > 2) return -EINVAL;
-    return sys_seek((int)fd, (off_t)off, (int)whence);
+    if (f->fd_type == FD_TYPE_VFS_DIR) {         /* rewinddir / seekdir */
+        if (whence == SEEK_SET && off >= 0) {
+            f->position = (uint32_t)off;
+            fd_commit_pos(p, (int)fd, f);
+            { fd_put(&fde); return off; }
+        }
+        if (whence == SEEK_CUR && off == 0) { fd_put(&fde); return f->position; }
+        { fd_put(&fde); return -EINVAL; }
+    }
+    if (f->fd_type != FD_TYPE_VFS) { fd_put(&fde); return -ESPIPE; }
+    if (whence < 0 || whence > 2) { fd_put(&fde); return -EINVAL; }
+    { fd_put(&fde); return sys_seek((int)fd, (off_t)off, (int)whence); }
 }
 
 static uint16_t lx_con_ws_rows, lx_con_ws_cols;   /* console TIOCSWINSZ override */
@@ -1989,18 +2018,19 @@ static long lx_inotify_read(process_t *p, long fd, void *ubuf, size_t len) {
 }
 
 static long lx_ioctl(process_t *p, long fd, unsigned long req, void *arg) {
-    if (!lx_fd_ok(p, fd)) return -EBADF;
+    file_descriptor_t fde;
+    if (fd_get(p, (int)(fd), &fde) < 0) return -EBADF;
     if (proc_fds(p)[fd].fd_type == FD_TYPE_INOTIFY) {
         if (req == LX_FIONREAD) {
             int n = (int)inotify_pending_bytes(proc_fds(p)[fd].file_handle);
-            return lx_put(arg, &n, sizeof(n));
+            { fd_put(&fde); return lx_put(arg, &n, sizeof(n)); }
         }
-        if (req == LX_FIONBIO) return sys_ioctl((int)fd, req, arg);
-        return -ENOTTY;
+        if (req == LX_FIONBIO) { fd_put(&fde); return sys_ioctl((int)fd, req, arg); }
+        { fd_put(&fde); return -ENOTTY; }
     }
     {
         kpty_t *pt = lx_fd_pty(p, fd);
-        if (pt) return lx_pty_ioctl(p, fd, pt, req, arg);
+        if (pt) { fd_put(&fde); return lx_pty_ioctl(p, fd, pt, req, arg); }
     }
     if (proc_fds(p)[fd].fd_type == FD_TYPE_DEV_TTY) {
         /* /dev/tty in a desktop-terminal process is that window's pty, so
@@ -2011,26 +2041,26 @@ static long lx_ioctl(process_t *p, long fd, unsigned long req, void *arg) {
          * and stopped itself with SIGTTIN (exit status 149). */
         for (long f = 0; f <= 2; f++) {
             kpty_t *ct = lx_fd_pty(p, f);
-            if (ct) return lx_pty_ioctl(p, fd, ct, req, arg);
+            if (ct) { fd_put(&fde); return lx_pty_ioctl(p, fd, ct, req, arg); }
         }
     }
     if (proc_fds(p)[fd].fd_type == FD_TYPE_DEV_FB)
-        return fbdev_ioctl(p, req, arg);
+        { fd_put(&fde); return fbdev_ioctl(p, req, arg); }
     if (proc_fds(p)[fd].fd_type == FD_TYPE_DEV_INPUT)
-        return evdev_ioctl(proc_fds(p)[fd].file_handle, req, arg);
+        { fd_put(&fde); return evdev_ioctl(proc_fds(p)[fd].file_handle, req, arg); }
     if (proc_fds(p)[fd].fd_type == FD_TYPE_DEV_UINPUT)
-        return uinput_ioctl(proc_fds(p)[fd].file_handle, req, arg);
+        { fd_put(&fde); return uinput_ioctl(proc_fds(p)[fd].file_handle, req, arg); }
     if (proc_fds(p)[fd].fd_type == FD_TYPE_DEV_WM)
-        return wm_dev_ioctl(proc_fds(p)[fd].file_handle, req, arg);
+        { fd_put(&fde); return wm_dev_ioctl(proc_fds(p)[fd].file_handle, req, arg); }
     bool tty = lx_fd_is_tty(p, fd);
     if (tty) {                                  /* KD / VT ioctls (fbdev apps) */
         bool handled = false;
         long kr = fbdev_tty_ioctl(p, req, arg, &handled);
-        if (handled) return kr;
+        if (handled) { fd_put(&fde); return kr; }
     }
     switch (req) {
         case LX_TCGETS: {
-            if (!tty) return -ENOTTY;
+            if (!tty) { fd_put(&fde); return -ENOTTY; }
             lx_ti_default(p);
             lx_termios_t ti;
             memset(&ti, 0, sizeof(ti));
@@ -2039,12 +2069,12 @@ static long lx_ioctl(process_t *p, long fd, unsigned long req, void *arg) {
             ti.c_cflag = p->linux_ti_cflag;
             ti.c_lflag = p->linux_ti_lflag;
             memcpy(ti.c_cc, p->linux_ti_cc, sizeof(ti.c_cc));
-            return lx_put(arg, &ti, sizeof(ti));
+            { fd_put(&fde); return lx_put(arg, &ti, sizeof(ti)); }
         }
         case LX_TCSETS: case LX_TCSETSW: case LX_TCSETSF: {
-            if (!tty) return -ENOTTY;
+            if (!tty) { fd_put(&fde); return -ENOTTY; }
             lx_termios_t ti;
-            if (lx_get(&ti, arg, sizeof(ti))) return -EFAULT;
+            if (lx_get(&ti, arg, sizeof(ti))) { fd_put(&fde); return -EFAULT; }
             p->linux_ti_iflag = ti.c_iflag;
             p->linux_ti_oflag = ti.c_oflag;
             p->linux_ti_cflag = ti.c_cflag;
@@ -2055,107 +2085,108 @@ static long lx_ioctl(process_t *p, long fd, unsigned long req, void *arg) {
                 extern void keyboard_set_linux_noncanon(bool enable);
                 keyboard_set_linux_noncanon(!(ti.c_lflag & LX_ICANON));
             }
-            return 0;
+            { fd_put(&fde); return 0; }
         }
         case LX_TIOCGWINSZ: {
-            if (!tty) return -ENOTTY;
+            if (!tty) { fd_put(&fde); return -ENOTTY; }
             uint32_t cols = 80, rows = 25;
             fb_console_get_size(&cols, &rows);
             if (lx_con_ws_rows && lx_con_ws_cols) { rows = lx_con_ws_rows; cols = lx_con_ws_cols; }
             lx_winsize_t ws = { (uint16_t)rows, (uint16_t)cols, 0, 0 };
-            return lx_put(arg, &ws, sizeof(ws));
+            { fd_put(&fde); return lx_put(arg, &ws, sizeof(ws)); }
         }
         case LX_TIOCSWINSZ: {
-            if (!tty) return -ENOTTY;
+            if (!tty) { fd_put(&fde); return -ENOTTY; }
             lx_winsize_t ws;
-            if (lx_get(&ws, arg, sizeof(ws))) return -EFAULT;
+            if (lx_get(&ws, arg, sizeof(ws))) { fd_put(&fde); return -EFAULT; }
             uint32_t cols = 80, rows = 25;
             fb_console_get_size(&cols, &rows);
             if (ws.ws_row == rows && ws.ws_col == cols) lx_con_ws_rows = lx_con_ws_cols = 0;
             else { lx_con_ws_rows = ws.ws_row; lx_con_ws_cols = ws.ws_col; }
-            return 0;
+            { fd_put(&fde); return 0; }
         }
         case LX_TIOCGPGRP: {
-            if (!tty) return -ENOTTY;
+            if (!tty) { fd_put(&fde); return -ENOTTY; }
             int pg = (int)process_get_fg_pgid();
             if (!pg) pg = (int)p->pgid;
-            return lx_put(arg, &pg, sizeof(pg));
+            { fd_put(&fde); return lx_put(arg, &pg, sizeof(pg)); }
         }
         case LX_TIOCSPGRP: {
-            if (!tty) return -ENOTTY;
+            if (!tty) { fd_put(&fde); return -ENOTTY; }
             int pg = 0;
-            if (lx_get(&pg, arg, sizeof(pg))) return -EFAULT;
-            if (pg < 0) return -EINVAL;
+            if (lx_get(&pg, arg, sizeof(pg))) { fd_put(&fde); return -EFAULT; }
+            if (pg < 0) { fd_put(&fde); return -EINVAL; }
             process_set_fg_pgid((uint32_t)pg);
-            return 0;
+            { fd_put(&fde); return 0; }
         }
         case 0x540E: /* TIOCSCTTY */
         case 0x5422: /* TIOCNOTTY */
-            return tty ? 0 : -ENOTTY;
+            { fd_put(&fde); return tty ? 0 : -ENOTTY; }
         case 0x5429: { /* TIOCGSID */
-            if (!tty) return -ENOTTY;
+            if (!tty) { fd_put(&fde); return -ENOTTY; }
             int sid = (int)p->sid;
-            return lx_put(arg, &sid, sizeof(sid));
+            { fd_put(&fde); return lx_put(arg, &sid, sizeof(sid)); }
         }
         case LX_FIONREAD:
         case LX_FIONBIO:
-            return sys_ioctl((int)fd, req, arg);
+            { fd_put(&fde); return sys_ioctl((int)fd, req, arg); }
         default:
-            if (tty) return -ENOTTY;
-            return sys_ioctl((int)fd, req, arg);
+            if (tty) { fd_put(&fde); return -ENOTTY; }
+            { fd_put(&fde); return sys_ioctl((int)fd, req, arg); }
     }
 }
 
 static long lx_fcntl(process_t *p, long fd, long cmd, long arg) {
-    if (!lx_fd_ok(p, fd)) return -EBADF;
+    file_descriptor_t fde;
+    if (fd_get(p, (int)(fd), &fde) < 0) return -EBADF;
     switch (cmd) {
         case LX_F_DUPFD:
-            return sys_fcntl((int)fd, F_DUPFD, (int)arg);
+            { fd_put(&fde); return sys_fcntl((int)fd, F_DUPFD, (int)arg); }
         case LX_F_DUPFD_CLOEXEC:
-            return sys_fcntl((int)fd, 1030, (int)arg);
+            { fd_put(&fde); return sys_fcntl((int)fd, 1030, (int)arg); }
         case LX_F_GETFD: {
-            if (!p->files) return -EBADF;
+            if (!p->files) { fd_put(&fde); return -EBADF; }
             uint64_t fl = files_lock(p->files);
-            if (!proc_fds(p)[fd].in_use) { files_unlock(p->files, fl); return -EBADF; }
+            if (!proc_fds(p)[fd].in_use) { files_unlock(p->files, fl); { fd_put(&fde); return -EBADF; } }
             long r = proc_fds(p)[fd].cloexec ? 1 : 0;
             files_unlock(p->files, fl);
-            return r;
+            { fd_put(&fde); return r; }
         }
         case LX_F_SETFD: {
-            if (!p->files) return -EBADF;
+            if (!p->files) { fd_put(&fde); return -EBADF; }
             uint64_t fl = files_lock(p->files);
-            if (!proc_fds(p)[fd].in_use) { files_unlock(p->files, fl); return -EBADF; }
+            if (!proc_fds(p)[fd].in_use) { files_unlock(p->files, fl); { fd_put(&fde); return -EBADF; } }
             proc_fds(p)[fd].cloexec = (arg & 1) != 0;
             files_unlock(p->files, fl);
-            return 0;
+            { fd_put(&fde); return 0; }
         }
         case LX_F_GETFL: {
-            if (!p->files) return -EBADF;
+            if (!p->files) { fd_put(&fde); return -EBADF; }
             uint64_t fl = files_lock(p->files);
-            if (!proc_fds(p)[fd].in_use) { files_unlock(p->files, fl); return -EBADF; }
+            if (!proc_fds(p)[fd].in_use) { files_unlock(p->files, fl); { fd_put(&fde); return -EBADF; } }
             uint32_t k = proc_fds(p)[fd].flags;
             files_unlock(p->files, fl);
             long l = (k & O_RDWR) ? 2 : (k & O_WRONLY) ? 1 : 0;
             if (fd <= 2 && lx_fd_is_tty(p, fd)) l = 2;
             if (k & O_APPEND)   l |= LX_O_APPEND;
             if (k & O_NONBLOCK) l |= LX_O_NONBLOCK;
-            return l;
+            { fd_put(&fde); return l; }
         }
         case LX_F_SETFL: {
-            if (!p->files) return -EBADF;
+            if (!p->files) { fd_put(&fde); return -EBADF; }
             uint64_t fl = files_lock(p->files);
-            if (!proc_fds(p)[fd].in_use) { files_unlock(p->files, fl); return -EBADF; }
+            if (!proc_fds(p)[fd].in_use) { files_unlock(p->files, fl); { fd_put(&fde); return -EBADF; } }
             uint32_t k = proc_fds(p)[fd].flags & ~(uint32_t)(O_APPEND | O_NONBLOCK);
             if (arg & LX_O_APPEND)   k |= O_APPEND;
             if (arg & LX_O_NONBLOCK) k |= O_NONBLOCK;
             proc_fds(p)[fd].flags = k;
             files_unlock(p->files, fl);
-            return 0;
+            { fd_put(&fde); return 0; }
         }
         case LX_F_GETLK: case LX_F_SETLK: case LX_F_SETLKW:
-            return 0;                           /* no locking: single user */
+            { fd_put(&fde); return 0; }                           /* no locking: single user */
         default:
-            return -EINVAL;
+            { fd_put(&fde); return -EINVAL; }
     }
 }
 
@@ -2177,29 +2208,31 @@ static long lx_mmap(process_t *p, uint64_t addr, uint64_t len, long prot, long f
             kf |= SYS_MMAP_KSHARED;
         return (long)sys_mmap((void *)addr, (size_t)len, (int)prot, kf);
     }
-    if (lx_fd_ok(p, fd) && proc_fds(p)[fd].fd_type == FD_TYPE_DEV_FB)
-        return fbdev_mmap(p, addr, len, prot, flags, off);
-    if (lx_fd_ok(p, fd) && proc_fds(p)[fd].fd_type == FD_TYPE_DEV_WM)
-        return wm_dev_mmap(proc_fds(p)[fd].file_handle, addr, len, prot, flags, off);
+    file_descriptor_t fde;
+    if (fd_get(p, (int)fd, &fde) < 0) return -EBADF;
+    if (lx_fd_ok(p, fd) && fde.fd_type == FD_TYPE_DEV_FB)
+        { fd_put(&fde); return fbdev_mmap(p, addr, len, prot, flags, off); }
+    if (lx_fd_ok(p, fd) && fde.fd_type == FD_TYPE_DEV_WM)
+        { fd_put(&fde); return wm_dev_mmap(fde.file_handle, addr, len, prot, flags, off); }
     /* File mapping: private copy of the file contents (no write-back). */
-    if (!lx_fd_ok(p, fd) || proc_fds(p)[fd].fd_type != FD_TYPE_VFS)
-        return -EBADF;
+    if (!lx_fd_ok(p, fd) || fde.fd_type != FD_TYPE_VFS)
+        { fd_put(&fde); return -EBADF; }
     if (off < 0 || (off & (PAGE_SIZE - 1)))
-        return -EINVAL;
+        { fd_put(&fde); return -EINVAL; }
     if (flags & LX_MAP_SHARED) {
         /* MAP_SHARED file: shared frames + write-back record (mmap_shared.c) */
         extern long shmf_map(uint64_t *pml4, uint64_t va, uint64_t len, int vfs_fd, uint64_t foff, bool writable);
         int kf = MAP_ANONYMOUS | MAP_PRIVATE | SYS_MMAP_KSHARED | ((flags & LX_MAP_FIXED) ? MAP_FIXED : 0);
         long va = (long)sys_mmap((void *)addr, (size_t)len, PROT_READ | PROT_WRITE | (int)(prot & PROT_EXEC), kf);
-        if (va < 0 && va > -4096) return va;
-        long r = shmf_map(lx_cur_pml4(), (uint64_t)va, len, proc_fds(p)[fd].vfs_fd, (uint64_t)off,
+        if (va < 0 && va > -4096) { fd_put(&fde); return va; }
+        long r = shmf_map(lx_cur_pml4(), (uint64_t)va, len, fde.vfs_fd, (uint64_t)off,
                           (prot & PROT_WRITE) != 0);
-        if (r < 0) { sys_munmap((void *)va, (size_t)len); return r; }
-        return va;
+        if (r < 0) { sys_munmap((void *)va, (size_t)len); { fd_put(&fde); return r; } }
+        { fd_put(&fde); return va; }
     }
     int kf = MAP_ANONYMOUS | MAP_PRIVATE | ((flags & LX_MAP_FIXED) ? MAP_FIXED : 0);
     long va = (long)sys_mmap((void *)addr, (size_t)len, PROT_READ | PROT_WRITE | (int)(prot & PROT_EXEC), kf);
-    if (va < 0 && va > -4096) return va;
+    if (va < 0 && va > -4096) { fd_put(&fde); return va; }
     long cur = sys_seek((int)fd, 0, SEEK_CUR);
     if (sys_seek((int)fd, (off_t)off, SEEK_SET) >= 0) {
         uint64_t done = 0;
@@ -2212,7 +2245,7 @@ static long lx_mmap(process_t *p, uint64_t addr, uint64_t len, long prot, long f
         }
     }
     if (cur >= 0) sys_seek((int)fd, (off_t)cur, SEEK_SET);
-    return va;
+    { fd_put(&fde); return va; }
 }
 
 static long lx_wait4(process_t *p, long pid, int *uwstatus, long options, void *urusage) {
@@ -3165,11 +3198,14 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
         if (strlen(path) >= sizeof(p->cwd)) return -ENAMETOOLONG;
         strcpy(p->cwd, path);
         return 0;
-    case LX_fchdir:
-        if (!lx_fd_ok(p, (long)a1)) return -EBADF;
-        if (proc_fds(p)[a1].fd_type != FD_TYPE_VFS_DIR || !proc_fds(p)[a1].file_handle) return -ENOTDIR;
-        kstrncpy(p->cwd, (const char *)proc_fds(p)[a1].file_handle, sizeof(p->cwd));
+    case LX_fchdir: {
+        file_descriptor_t fde;
+        if (fd_get(p, (int)a1, &fde) < 0) return -EBADF;
+        if (fde.fd_type != FD_TYPE_VFS_DIR || !fde.file_handle) { fd_put(&fde); return -ENOTDIR; }
+        kstrncpy(p->cwd, (const char *)fde.file_handle, sizeof(p->cwd));
+        fd_put(&fde);
         return 0;
+    }
     case LX_mkdir: case LX_mkdirat: {
         long dfd = nr == LX_mkdir ? LX_AT_FDCWD : (long)(int)a1;
         const char *up = (const char *)(nr == LX_mkdir ? a1 : a2);
@@ -3220,12 +3256,16 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
             r = vfs_truncate(path, (uint64_t)a2);
             return r < 0 ? (r == -1 ? -EIO : r) : 0;
         }
-        if (!lx_fd_ok(p, (long)a1)) return -EBADF;
-        if (proc_fds(p)[a1].fd_type == FD_TYPE_DEV_NULL) return 0;
-        if (proc_fds(p)[a1].fd_type != FD_TYPE_VFS) return -EINVAL;
+        {
+        file_descriptor_t fde;
+        if (fd_get(p, (int)a1, &fde) < 0) return -EBADF;
+        if (fde.fd_type == FD_TYPE_DEV_NULL) { fd_put(&fde); return 0; }
+        if (fde.fd_type != FD_TYPE_VFS) { fd_put(&fde); return -EINVAL; }
         /* Per-fs ftruncate (exFAT); FAT32 still ignores the length. */
-        r = vfs_ftruncate(proc_fds(p)[a1].vfs_fd, (uint64_t)a2);
+        r = vfs_ftruncate(fde.vfs_fd, (uint64_t)a2);
+        fd_put(&fde);
         return r < 0 ? (r == -1 ? -EIO : r) : 0;
+        }
     }
     case LX_umask:   return sys_umask((mode_t)a1);
     case LX_chmod: case LX_fchmodat: case LX_fchmod: {
@@ -4226,25 +4266,32 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
         long out_fd = (long)(int)a1, in_fd = (long)(int)a2;
         off_t *uoff = (off_t *)a3;
         size_t count = (size_t)a4;
-        if (!lx_fd_ok(p, out_fd) || !lx_fd_ok(p, in_fd)) return -EBADF;
+        file_descriptor_t pin_in, pin_out;
+        int gin = fd_get(p, (int)in_fd, &pin_in);
+        int gout = fd_get(p, (int)out_fd, &pin_out);
+        if (gin < 0 || gout < 0) {
+            if (gin == 0) fd_put(&pin_in);
+            if (gout == 0) fd_put(&pin_out);
+            return -EBADF;
+        }
         off_t off = 0;
         if (uoff) {
-            if (lx_get(&off, uoff, sizeof(off))) return -EFAULT;
+            if (lx_get(&off, uoff, sizeof(off))) { fd_put(&pin_in); fd_put(&pin_out); return -EFAULT; }
         }
         if (count > (1u << 20)) count = 1u << 20; /* 1 MiB cap per call */
         uint8_t *buf = (uint8_t *)kalloc(count ? (uint32_t)count : 1);
-        if (!buf) return -ENOMEM;
+        if (!buf) { fd_put(&pin_in); fd_put(&pin_out); return -ENOMEM; }
         long saved = -1;
         if (uoff) {
             saved = sys_seek((int)in_fd, 0, SEEK_CUR);
-            if (saved < 0) { kfree(buf); return saved; }
+            if (saved < 0) { kfree(buf); { fd_put(&pin_in); fd_put(&pin_out); return saved; } }
             r = sys_seek((int)in_fd, off, SEEK_SET);
-            if (r < 0) { kfree(buf); return r; }
+            if (r < 0) { kfree(buf); { fd_put(&pin_in); fd_put(&pin_out); return r; } }
         }
         /* buf is a kernel bounce buffer: let sys_read/sys_write accept it
          * (they used to reject it with -EFAULT -- sendfile never worked). */
         int kb = uaccess_kbuf_begin(buf, count ? count : 1);
-        if (kb < 0) { kfree(buf); return -EAGAIN; }
+        if (kb < 0) { kfree(buf); { fd_put(&pin_in); fd_put(&pin_out); return -EAGAIN; } }
         long total = 0;
         while ((size_t)total < count) {
             long n = (long)sys_read((int)in_fd, buf + total, count - (size_t)total);
@@ -4268,7 +4315,7 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
             if (saved >= 0) (void)sys_seek((int)in_fd, (off_t)saved, SEEK_SET);
         }
         kfree(buf);
-        return total;
+        { fd_put(&pin_in); fd_put(&pin_out); return total; }
     }
     case LX_copy_file_range: {
         /* copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) */
@@ -4276,20 +4323,27 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
         off_t *uoff_in = (off_t *)a2, *uoff_out = (off_t *)a4;
         size_t len = (size_t)a5;
         (void)a6;
-        if (!lx_fd_ok(p, in_fd) || !lx_fd_ok(p, out_fd)) return -EBADF;
+        file_descriptor_t pin_in, pin_out;
+        int gin = fd_get(p, (int)in_fd, &pin_in);
+        int gout = fd_get(p, (int)out_fd, &pin_out);
+        if (gin < 0 || gout < 0) {
+            if (gin == 0) fd_put(&pin_in);
+            if (gout == 0) fd_put(&pin_out);
+            return -EBADF;
+        }
         /* Reuse sendfile-style loop via temporary offset dance. */
         off_t in_off = 0, out_off = 0;
-        if (uoff_in && lx_get(&in_off, uoff_in, sizeof(in_off))) return -EFAULT;
-        if (uoff_out && lx_get(&out_off, uoff_out, sizeof(out_off))) return -EFAULT;
+        if (uoff_in && lx_get(&in_off, uoff_in, sizeof(in_off))) { fd_put(&pin_in); fd_put(&pin_out); return -EFAULT; }
+        if (uoff_out && lx_get(&out_off, uoff_out, sizeof(out_off))) { fd_put(&pin_in); fd_put(&pin_out); return -EFAULT; }
         if (len > (1u << 20)) len = 1u << 20;
         uint8_t *buf = (uint8_t *)kalloc(len ? (uint32_t)len : 1);
-        if (!buf) return -ENOMEM;
+        if (!buf) { fd_put(&pin_in); fd_put(&pin_out); return -ENOMEM; }
         long sin = sys_seek((int)in_fd, 0, SEEK_CUR);
         long sout = sys_seek((int)out_fd, 0, SEEK_CUR);
-        if (uoff_in) { r = sys_seek((int)in_fd, in_off, SEEK_SET); if (r < 0) { kfree(buf); return r; } }
-        if (uoff_out) { r = sys_seek((int)out_fd, out_off, SEEK_SET); if (r < 0) { kfree(buf); return r; } }
+        if (uoff_in) { r = sys_seek((int)in_fd, in_off, SEEK_SET); if (r < 0) { kfree(buf); { fd_put(&pin_in); fd_put(&pin_out); return r; } } }
+        if (uoff_out) { r = sys_seek((int)out_fd, out_off, SEEK_SET); if (r < 0) { kfree(buf); { fd_put(&pin_in); fd_put(&pin_out); return r; } } }
         int kb = uaccess_kbuf_begin(buf, len ? len : 1);   /* kernel bounce buffer, as in sendfile */
-        if (kb < 0) { kfree(buf); return -EAGAIN; }
+        if (kb < 0) { kfree(buf); { fd_put(&pin_in); fd_put(&pin_out); return -EAGAIN; } }
         long total = 0;
         while ((size_t)total < len) {
             long n = (long)sys_read((int)in_fd, buf, len - (size_t)total);
@@ -4314,7 +4368,7 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
         if (!uoff_in && sin >= 0) (void)sys_seek((int)in_fd, (off_t)sin + (total > 0 ? total : 0), SEEK_SET);
         if (!uoff_out && sout >= 0) (void)sys_seek((int)out_fd, (off_t)sout + (total > 0 ? total : 0), SEEK_SET);
         kfree(buf);
-        return total;
+        { fd_put(&pin_in); fd_put(&pin_out); return total; }
     }
 
     case LX_futex: {
