@@ -3307,6 +3307,177 @@ static int t_dyn_glibc_dlopen(char *d, size_t n) {
     CHECK(r == 0 && strstr(out, "DLOPEN_OK"), "exit %d out='%.200s'", r, out);
     R(PASS, "glibc dlopen: %.100s", out);
 }
+/* Unmodified Debian/Ubuntu glibc programs (tests/dynlink/build_glibc_apps.sh:
+ * /usr/bin/<name> plus their own shared libraries in /lib/x86_64-linux-gnu).
+ * "@F" in an argument is a test text file, "@D" a scratch directory.  Every
+ * result goes to /glibc_apps_log.txt so a failing program can be named. */
+struct ga_case { const char *av[8]; int ex; const char *want; int exact; const char *alt; };
+static const struct ga_case ga_cases[] = {
+    { { "ls", "/", 0 }, 0, "bin", 0 },
+    { { "ls", "-la", "/lib64", 0 }, 0, "ld-linux-x86-64.so.2", 0 },
+    { { "ls", "-l", "@F", 0 }, 0, "ga.txt", 0 },
+    { { "cat", "@F", 0 }, 0, "alpha\nbeta\ngamma\nbeta\n", 1 },
+    { { "head", "-n", "1", "@F", 0 }, 0, "alpha\n", 1 },
+    { { "tail", "-n", "1", "@F", 0 }, 0, "beta\n", 1 },
+    { { "wc", "-l", "@F", 0 }, 0, "4 ", 0 },
+    { { "sort", "-u", "@F", 0 }, 0, "alpha\nbeta\ngamma\n", 1 },
+    { { "uniq", "@F", 0 }, 0, "alpha", 0 },
+    { { "grep", "-c", "beta", "@F", 0 }, 0, "2\n", 1 },
+    { { "grep", "-E", "^g.m+a$", "@F", 0 }, 0, "gamma\n", 1 },
+    { { "sed", "s/alpha/omega/", "@F", 0 }, 0, "omega\nbeta", 0 },
+    { { "cut", "-c", "1-2", "@F", 0 }, 0, "al\nbe\nga\nbe\n", 1 },
+    { { "find", "/lib64", "-name", "ld-*", 0 }, 0, "/lib64/ld-linux-x86-64.so.2", 0 },
+    { { "bash", "-c", "echo $((6*7))", 0 }, 0, "42\n", 1 },
+    { { "bash", "-c", "for i in 1 2 3; do echo -n $i; done; x=$(/usr/bin/echo sub); echo $x", 0 }, 0, "123sub\n", 1 },
+    { { "bash", "-c", "echo abc | /usr/bin/tr a-z A-Z", 0 }, 0, "ABC\n", 1 },
+    { { "bash", "-c", "printf 'x\\ny\\n' | /usr/bin/xargs /usr/bin/echo", 0 }, 0, "x y\n", 1 },
+    { { "bash", "-c", "/usr/bin/echo hi | /usr/bin/tee @D.tee >/dev/null; /usr/bin/cat @D.tee; /usr/bin/rm -f @D.tee", 0 }, 0, "hi\n", 1 },
+    { { "uname", "-s", 0 }, 0, "", 0 },
+    { { "date", "+%Y", 0 }, 0, "20", 0 },
+    { { "env", 0 }, 0, "", 0 },
+    { { "stat", "-c", "%s", "@F", 0 }, 0, "22\n", 1 },
+    { { "readlink", "-f", "/lib64", 0 }, 0, "/lib64", 0 },
+    { { "mkdir", "-p", "@D/sub", 0 }, 0, "", 0 },
+    { { "touch", "@D/sub/t", 0 }, 0, "", 0 },
+    { { "cp", "@F", "@D/sub/c", 0 }, 0, "", 0 },
+    { { "mv", "@D/sub/c", "@D/sub/m", 0 }, 0, "", 0 },
+    { { "md5sum", "@D/sub/m", 0 }, 0, "e8dcdc1b", 0 },
+    { { "ln", "-sf", "m", "@D/sub/l", 0 }, 0, "", 0, "Operation not permitted" },  /* FAT32 /tmp: EPERM like vfat */
+    { { "du", "-s", "@D", 0 }, 0, "", 0 },
+    { { "rm", "-rf", "@D", 0 }, 0, "", 0 },
+    { { "df", "/", 0 }, 0, "", 0 },
+    { { "basename", "/a/b.c", ".c", 0 }, 0, "b\n", 1 },
+    { { "dirname", "/a/b", 0 }, 0, "/a\n", 1 },
+    { { "id", 0 }, 0, "uid=", 0 },
+    { { "printf", "%05d", "42", 0 }, 0, "00042", 1 },
+    { { "seq", "3", 0 }, 0, "1\n2\n3\n", 1 },
+    { { "expr", "6", "*", "7", 0 }, 0, "42\n", 1 },
+    { { "sleep", "0.1", 0 }, 0, "", 0 },
+    { { "true", 0 }, 0, "", 0 },
+    { { "false", 0 }, 1, "", 0 },
+    { { "echo", "glibc", "apps", 0 }, 0, "glibc apps\n", 1 },
+};
+static void ga_sub(char *dst, size_t cap, const char *s, const char *F, const char *D) {
+    size_t o = 0;
+    while (*s && o + 1 < cap) {
+        if (s[0] == '@' && (s[1] == 'F' || s[1] == 'D')) {
+            const char *r = s[1] == 'F' ? F : D; size_t l = strlen(r);
+            if (o + l >= cap) break; memcpy(dst + o, r, l); o += l; s += 2;
+        } else dst[o++] = *s++;
+    }
+    dst[o] = 0;
+}
+static int t_dyn_glibc_apps(char *d, size_t n) {
+    if (!glibc_have("/usr/bin/ls", d, n)) return SKIP;
+    char F[160], D[160]; tpath(F, sizeof(F), "ga.txt"); tpath(D, sizeof(D), "ga_dir");
+    CHECKE(put_file(F, "alpha\nbeta\ngamma\nbeta\n", 22) == 0, "write");
+    int lfd = open("/glibc_apps_log.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int ok = 0, run = 0, miss = 0; char bad[200]; bad[0] = 0;
+    static char out[4096];
+    for (size_t i = 0; i < sizeof(ga_cases) / sizeof(ga_cases[0]); i++) {
+        const struct ga_case *c = &ga_cases[i];
+        char a[8][256]; char *av[9]; int k = 0;
+        for (; k < 8 && c->av[k]; k++) {
+            if (k == 0) snprintf(a[0], sizeof(a[0]), "/usr/bin/%s", c->av[0]);
+            else ga_sub(a[k], sizeof(a[k]), c->av[k], F, D);
+            av[k] = a[k];
+        }
+        av[k] = NULL;
+        if (access(av[0], F_OK)) { miss++; continue; }
+        run++;
+        int r = run_capture(av, out, sizeof(out), 15000);
+        int good = r == c->ex && (c->exact ? !strcmp(out, c->want) : strstr(out, c->want) != NULL);
+        if (!good && c->alt && r == 1 && strstr(out, c->alt)) good = 2;   /* accepted fs limitation */
+        if (good) ok++;
+        else if (strlen(bad) + strlen(c->av[0]) + 2 < sizeof(bad)) { strcat(bad, " "); strcat(bad, c->av[0]); }
+        if (lfd >= 0) {
+            char hdr[512]; int hl = snprintf(hdr, sizeof(hdr), "%s %s", good == 2 ? "OK* " : good ? "OK  " : "FAIL", av[0]);
+            for (int j = 1; j < k && hl < 400; j++) hl += snprintf(hdr + hl, sizeof(hdr) - hl, " '%.60s'", av[j]);
+            hl += snprintf(hdr + hl, sizeof(hdr) - hl, " -> exit %d\n", r);
+            write(lfd, hdr, hl);
+            if (!good) { write(lfd, out, strlen(out) > 1500 ? 1500 : strlen(out)); write(lfd, "\n----\n", 6); }
+        }
+    }
+    if (lfd >= 0) { char s[96]; int l = snprintf(s, sizeof(s), "TOTAL %d/%d ok, %d missing\n", ok, run, miss); write(lfd, s, l); close(lfd); }
+    unlink(F);
+    CHECK(run > 0, "no glibc programs found in /usr/bin");
+    CHECK(ok == run, "%d/%d ok, failing:%.150s (see /glibc_apps_log.txt)", ok, run, bad);
+    R(PASS, "%d unmodified Ubuntu glibc programs ran (%d missing)", ok, miss);
+}
+/* Small Linux-ABI calls glibc programs make (stage 3): close_range, xattrs,
+ * capget, personality, mincore. */
+#include <sys/xattr.h>
+#include <sys/personality.h>
+#include <sys/syscall.h>
+static int t_lx_close_range(char *d, size_t n) {
+    int b = open("/dev/null", O_RDONLY); CHECKE(b >= 0, "open /dev/null");
+    CHECKE(dup2(b, 40) == 40 && dup2(b, 41) == 41 && dup2(b, 42) == 42, "dup2");
+    close(b);
+    CHECKE(syscall(436, 41, 42, 4) == 0, "close_range CLOEXEC");
+    CHECK(fcntl(41, F_GETFD) == FD_CLOEXEC && fcntl(42, F_GETFD) == FD_CLOEXEC && fcntl(40, F_GETFD) == 0,
+          "CLOEXEC flags 40=%d 41=%d 42=%d", fcntl(40, F_GETFD), fcntl(41, F_GETFD), fcntl(42, F_GETFD));
+    CHECKE(syscall(436, 41, ~0U, 0) == 0, "close_range 41..~0");
+    errno = 0; int r41 = fcntl(41, F_GETFD), e41 = errno; errno = 0; int r42 = fcntl(42, F_GETFD), e42 = errno;
+    CHECK(r41 == -1 && e41 == EBADF && r42 == -1 && e42 == EBADF, "41/42 still open (%d/%d)", r41, r42);
+    CHECK(fcntl(40, F_GETFD) == 0, "fd 40 closed by mistake");
+    errno = 0; long r = syscall(436, 5, 3, 0);
+    CHECK(r == -1 && errno == EINVAL, "first > last -> %ld errno %d (want EINVAL)", r, errno);
+    errno = 0; r = syscall(436, 40, 40, 1);
+    CHECK(r == -1 && errno == EINVAL, "bad flag -> %ld errno %d (want EINVAL)", r, errno);
+    close(40);
+    R(PASS, "CLOEXEC range, close to ~0U, EINVAL for bad range/flags");
+}
+static int t_lx_xattr(char *d, size_t n) {
+    char f[160], buf[64]; tpath(f, sizeof(f), "xattr.txt"); CHECKE(put_file(f, "x", 1) == 0, "write");
+    errno = 0; ssize_t r = getxattr(f, "user.test", buf, sizeof(buf)); int e = errno;
+    ssize_t l = listxattr(f, buf, sizeof(buf));
+    errno = 0; int s = setxattr(f, "user.test", "v", 1, 0); int es = errno;
+    errno = 0; ssize_t fb = fgetxattr(-1, "user.test", buf, sizeof(buf)); int efb = errno;
+    errno = 0; ssize_t lr = lgetxattr(f, "security.selinux", buf, sizeof(buf)); int el = errno;
+    unlink(f);
+    CHECK(r == -1 && (e == ENODATA || e == ENOTSUP), "getxattr -> %zd errno %d (want ENODATA)", r, e);
+    CHECK(lr == -1 && (el == ENODATA || el == ENOTSUP), "lgetxattr -> %zd errno %d", lr, el);
+    CHECK(l == 0, "listxattr -> %zd (want 0: no attributes)", l);
+    CHECK(s == -1 && (es == ENOTSUP || es == EPERM), "setxattr -> %d errno %d (want ENOTSUP)", s, es);
+    CHECK(fb == -1 && efb == EBADF, "fgetxattr(-1) -> %zd errno %d (want EBADF)", fb, efb);
+    R(PASS, "get/lget ENODATA, list empty, set ENOTSUP, bad fd EBADF");
+}
+static int t_lx_capget(char *d, size_t n) {
+    struct { uint32_t version; int pid; } h = { 0x20080522u, 0 };
+    struct { uint32_t eff, perm, inh; } c[2]; memset(c, 0xff, sizeof(c));
+    CHECKE(syscall(125, &h, c) == 0, "capget v3");
+    CHECK(c[0].inh != 0xffffffffu && c[1].inh != 0xffffffffu, "capget did not fill both data words");
+    h.version = 0;
+    CHECKE(syscall(125, &h, NULL) == 0, "capget version probe");
+    CHECK(h.version == 0x20080522u, "preferred version 0x%x (want 0x20080522)", h.version);
+    h.version = 0; errno = 0; long r = syscall(125, &h, c);
+    CHECK(r == -1 && errno == EINVAL, "bad version with data -> %ld errno %d (want EINVAL)", r, errno);
+    R(PASS, "v3 fills data, version probe -> 0x20080522, bad version EINVAL");
+}
+static int t_lx_personality(char *d, size_t n) {
+    int p = personality(0xffffffff);
+    CHECK(p == 0, "personality query -> 0x%x (want 0 = PER_LINUX)", p);
+    CHECK(personality(0) == 0, "personality(PER_LINUX) failed");
+    R(PASS, "PER_LINUX");
+}
+static int t_lx_mincore(char *d, size_t n) {
+    long ps = 4096; unsigned char v[4] = { 0 };
+    char *m = mmap(NULL, 3 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECKE(m != MAP_FAILED, "mmap");
+    for (int i = 0; i < 3; i++) m[i * ps] = 1;
+    CHECKE(mincore(m, 3 * ps, v) == 0, "mincore 3 pages");
+    CHECK((v[0] & 1) && (v[1] & 1) && (v[2] & 1), "resident bits %d %d %d", v[0], v[1], v[2]);
+    errno = 0; int r = mincore(m + 1, ps, v);
+    CHECK(r == -1 && errno == EINVAL, "unaligned -> %d errno %d (want EINVAL)", r, errno);
+    CHECKE(munmap(m + ps, ps) == 0, "munmap middle");
+    errno = 0; r = mincore(m, 3 * ps, v);
+    CHECK(r == -1 && errno == ENOMEM, "hole -> %d errno %d (want ENOMEM)", r, errno);
+    CHECKE(mincore(m + 2 * ps, ps, v) == 0, "mincore last page");
+    munmap(m, ps); munmap(m + 2 * ps, ps);
+    errno = 0; r = mincore((void *)0x7ffffffff000ULL - 0x100000000ULL, ps, v);
+    CHECK(r == -1 && errno == ENOMEM, "unmapped high address -> %d errno %d (want ENOMEM)", r, errno);
+    R(PASS, "resident 3/3, EINVAL unaligned, ENOMEM for hole and unmapped");
+}
 /* sendfile + copy_file_range between regular files (the kernel used to hand its
  * bounce buffer to sys_read, which refused it: both always failed with EFAULT;
  * glibc cat uses copy_file_range when stdout is a file). */
@@ -4180,6 +4351,10 @@ static const struct test tests[] = {
     { "dyn", "bad_interp", t_dyn_bad_interp, 20, 0 },
     { "dyn", "glibc_hello", t_dyn_glibc_hello, 30, 0 }, { "dyn", "glibc_coreutils", t_dyn_glibc_coreutils, 30, 0 },
     { "dyn", "glibc_dlopen", t_dyn_glibc_dlopen, 30, 0 },
+    { "dyn", "glibc_apps", t_dyn_glibc_apps, 240, 0 },
+    { "lxabi", "close_range", t_lx_close_range, 10, 0 }, { "lxabi", "xattr", t_lx_xattr, 10, 0 },
+    { "lxabi", "capget", t_lx_capget, 10, 0 }, { "lxabi", "personality", t_lx_personality, 10, 0 },
+    { "lxabi", "mincore", t_lx_mincore, 10, 0 },
     { "tcc", "selfhost", t_tcc_selfhost, 400, 0 },
 };
 #define NTESTS (int)(sizeof(tests) / sizeof(tests[0]))

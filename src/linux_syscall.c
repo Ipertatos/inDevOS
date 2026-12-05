@@ -168,6 +168,16 @@ enum {
     LX_waitid = 247, LX_mknodat = 259, LX_futimesat = 261, LX_linkat = 265,
     LX_symlinkat = 266, LX_fallocate = 285, LX_preadv = 295, LX_pwritev = 296,
     LX_preadv2 = 327, LX_pwritev2 = 328, LX_memfd_create = 319,
+    /* glibc-program extras (stage 2): */
+    LX_capget = 125, LX_capset = 126, LX_personality = 135,
+    LX_sched_setparam = 142, LX_sched_getparam = 143, LX_sched_setscheduler = 144,
+    LX_sched_getscheduler = 145, LX_sched_get_priority_max = 146,
+    LX_sched_get_priority_min = 147, LX_mlock = 149, LX_munlock = 150,
+    LX_mlockall = 151, LX_munlockall = 152,
+    LX_setxattr = 188, LX_lsetxattr = 189, LX_fsetxattr = 190, LX_getxattr = 191,
+    LX_lgetxattr = 192, LX_fgetxattr = 193, LX_listxattr = 194, LX_llistxattr = 195,
+    LX_flistxattr = 196, LX_removexattr = 197, LX_lremovexattr = 198,
+    LX_fremovexattr = 199, LX_close_range = 436,
 };
 
 /* ------------------------------------------------------------------------ */
@@ -4041,6 +4051,106 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
         if (lx_put((void *)a3, &mask, sizeof(mask))) return -EFAULT;
         return 8;
     }
+    /* ---- small calls glibc programs make (coreutils ls/cp/mv probe xattrs
+     * for ACLs and SELinux labels; ENODATA = "no such attribute", which they
+     * treat as "none"; an empty list for list*xattr). ---- */
+    case LX_getxattr: case LX_lgetxattr: case LX_fgetxattr:
+        if (nr == LX_fgetxattr && !lx_fd_ok(p, (long)(int)a1)) return -EBADF;
+        return -61;                             /* ENODATA */
+    case LX_listxattr: case LX_llistxattr: case LX_flistxattr:
+        if (nr == LX_flistxattr && !lx_fd_ok(p, (long)(int)a1)) return -EBADF;
+        return 0;                               /* no attributes */
+    case LX_setxattr: case LX_lsetxattr: case LX_fsetxattr:
+        if (nr == LX_fsetxattr && !lx_fd_ok(p, (long)(int)a1)) return -EBADF;
+        return -95;                             /* ENOTSUP: no xattr storage */
+    case LX_removexattr: case LX_lremovexattr: case LX_fremovexattr:
+        if (nr == LX_fremovexattr && !lx_fd_ok(p, (long)(int)a1)) return -EBADF;
+        return -61;                             /* ENODATA */
+    case LX_close_range: {
+        /* close_range(first, last, flags): CLOSE_RANGE_UNSHARE = 2,
+         * CLOSE_RANGE_CLOEXEC = 4.  Each fd goes through LX_close so device
+         * fds (fbdev, ...) get their normal close handling. */
+        uint32_t lo = (uint32_t)a1, top = (uint32_t)a2;
+        if ((a3 & ~6ULL) || lo > top) return -EINVAL;
+        if (a3 & 2) { long u = sys_unshare(0x400); if (u < 0) return u; }  /* CLONE_FILES */
+        uint32_t hi = top < MAX_OPEN_FILES_SYSCALL - 1 ? top : MAX_OPEN_FILES_SYSCALL - 1;
+        for (uint32_t i = lo; i <= hi && i < MAX_OPEN_FILES_SYSCALL; i++) {
+            if (!lx_fd_ok(p, (long)i)) continue;
+            if (a3 & 4) {
+                uint64_t fl = files_lock(p->files);
+                if (proc_fds(p)[i].in_use) proc_fds(p)[i].cloexec = true;
+                files_unlock(p->files, fl);
+            } else {
+                linux_syscall_frame_t f2 = *fr;
+                f2.nr = LX_close; f2.a1 = i;
+                (void)lx_dispatch(&f2);
+            }
+        }
+        return 0;
+    }
+    case LX_capget: {
+        /* header {u32 version; int pid}; data[2] {effective, permitted, inheritable}. */
+        uint32_t hdr[2];
+        if (!a1 || lx_get(hdr, (const void *)a1, sizeof(hdr))) return -EFAULT;
+        if (hdr[0] != 0x19980330u && hdr[0] != 0x20071026u && hdr[0] != 0x20080522u) {
+            hdr[0] = 0x20080522u;
+            if (lx_put((void *)a1, hdr, 4)) return -EFAULT;
+            return a2 ? -EINVAL : 0;
+        }
+        if (a2) {
+            uint32_t d[6] = {0};
+            if (lx_put((void *)a2, d, hdr[0] == 0x19980330u ? 12 : 24)) return -EFAULT;
+        }
+        return 0;
+    }
+    case LX_capset: return -EPERM;
+    case LX_personality:
+        return 0;                               /* PER_LINUX; changes are accepted and ignored */
+    case LX_sched_getscheduler:
+        if ((long)(int)a1 < 0) return -EINVAL;
+        return 0;                               /* SCHED_OTHER */
+    case LX_sched_getparam: {
+        int prio = 0;
+        if ((long)(int)a1 < 0 || !a2) return -EINVAL;
+        if (lx_put((void *)a2, &prio, sizeof(prio))) return -EFAULT;
+        return 0;
+    }
+    case LX_sched_setscheduler:
+        if ((long)(int)a1 < 0) return -EINVAL;
+        return ((int)a2 & ~0x40000000) == 0 || (int)a2 == 3 || (int)a2 == 5 ? 0 : -EPERM;  /* OTHER/BATCH/IDLE */
+    case LX_sched_setparam:
+        if ((long)(int)a1 < 0 || !a2) return -EINVAL;
+        return 0;
+    case LX_sched_get_priority_max:
+        return ((int)a1 == 1 || (int)a1 == 2) ? 99 : ((int)a1 == 0 || (int)a1 == 3 || (int)a1 == 5) ? 0 : -EINVAL;
+    case LX_sched_get_priority_min:
+        return ((int)a1 == 1 || (int)a1 == 2) ? 1 : ((int)a1 == 0 || (int)a1 == 3 || (int)a1 == 5) ? 0 : -EINVAL;
+    case LX_mincore: {
+        /* Resident bits from the live page tables.  Linux: ENOMEM when any page
+         * of the range is not mapped, EINVAL for an unaligned start.  User
+         * mappings here are populated eagerly and never swapped, so a present
+         * user PTE means "mapped and resident". */
+        const uint64_t ulim = 0x00007FFFFFFFF000ULL;
+        if (a1 & 4095) return -EINVAL;
+        if (a2 == 0) return 0;
+        if (a2 > ulim || a1 > ulim - a2) return -ENOMEM;
+        uint64_t *pml4 = lx_cur_pml4();
+        uint64_t pages = (a2 + 4095) / 4096, done = 0;
+        uint8_t v[64];
+        while (done < pages) {
+            uint64_t c = pages - done > 64 ? 64 : pages - done;
+            for (uint64_t k = 0; k < c; k++) {
+                uint64_t *pte = vmm_get_pte_in(pml4, a1 + (done + k) * 4096);
+                if (!pte || !(*pte & 1) || !(*pte & 4)) return -ENOMEM;   /* present + user */
+                v[k] = 1;
+            }
+            if (lx_put((void *)(a3 + done), v, c)) return -EFAULT;
+            done += c;
+        }
+        return 0;
+    }
+    case LX_mlock: case LX_munlock: case LX_mlockall: case LX_munlockall:
+        return 0;                               /* no swap: everything stays resident */
     case LX_getcpu: {
         uint32_t z = 0;
         if (a1 && lx_put((void *)a1, &z, 4)) return -EFAULT;

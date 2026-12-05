@@ -6,6 +6,8 @@
 #       /bin/{hello_dyn,hello_dyn_nopie,dlopen_test,needed_test}.exe      (ostest dyn.*)
 #   tests/dynlink/build/glibc               -> /lib64/ld-linux-x86-64.so.2,
 #       /lib/x86_64-linux-gnu/{libc.so.6,libdltest_glibc.so}, /bin/*_glibc.exe (dyn.glibc_*)
+#   tests/dynlink/build/glibc_apps (build_glibc_apps.sh) -> /usr/bin/<name>,
+#       /lib/x86_64-linux-gnu/<soname>                            (dyn.glibc_apps)
 #   tests/sdl2/build/sdl2demo.exe           -> /bin/sdl2demo.exe            (sdl2.*)
 #   tests/tcc/src (build_tcc_src.sh)        -> /usr/src/tcc                  (tcc.selfhost)
 # Missing build outputs are reported and left out (ostest then SKIPs those tests).
@@ -41,6 +43,15 @@ if [[ -f $DYN/glibc/ld-linux-x86-64.so.2 && -f $DYN/glibc/libc.so.6 ]]; then
     echo "stage_disk: dynlink (glibc) staged"
 else
     echo "stage_disk: no glibc runtime in $DYN/glibc: dyn.glibc_* will skip"
+fi
+GA=$DYN/glibc_apps
+if [[ -d $GA/bin && -f $DYN/glibc/libc.so.6 ]]; then
+    mkdirs /usr /usr/bin /lib /lib/x86_64-linux-gnu
+    for f in "$GA"/lib/*; do [[ -f $f ]] && put "$f" "/lib/x86_64-linux-gnu/$(basename "$f")"; done
+    for f in "$GA"/bin/*; do [[ -f $f ]] && put "$f" "/usr/bin/$(basename "$f")"; done
+    echo "stage_disk: glibc apps staged (/usr/bin, tests/dynlink/build_glibc_apps.sh)"
+else
+    echo "stage_disk: no $GA (tests/dynlink/build_glibc_apps.sh): dyn.glibc_apps will skip"
 fi
 if [[ -f tests/sdl2/build/sdl2demo.exe ]]; then
     mkdirs /bin; put tests/sdl2/build/sdl2demo.exe /bin/sdl2demo.exe

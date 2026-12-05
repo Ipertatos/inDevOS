@@ -135,6 +135,29 @@ if [[ -f $DYN/glibc/ld-linux-x86-64.so.2 && -f $DYN/glibc/libc.so.6 ]]; then
     done
 fi
 
+# Unmodified Ubuntu/Debian glibc programs + their shared libraries
+# (tests/dynlink/build_glibc_apps.sh) as /usr/bin/<name> and
+# /lib/x86_64-linux-gnu/<soname>.  PATH stays /bin:/ so busybox applets keep
+# winning; run these by full path (/usr/bin/ls ...).  GLIBC_APPS=0 skips them.
+GA=$DYN/glibc_apps
+if [[ "${GLIBC_APPS:-1}" != 0 && -d $GA/bin && -f $DYN/glibc/libc.so.6 ]]; then
+    mmd -D s -i "$ROOTFS" ::/usr ::/usr/bin ::/lib ::/lib/x86_64-linux-gnu 2>/dev/null </dev/null || true
+    nga=0
+    for f in "$GA"/lib/*; do [[ -f $f ]] && mcopy -o -i "$ROOTFS" "$f" "::/lib/x86_64-linux-gnu/$(basename "$f")" </dev/null && nga=$((nga + 1)); done
+    for f in "$GA"/bin/*; do [[ -f $f ]] && mcopy -o -i "$ROOTFS" "$f" "::/usr/bin/$(basename "$f")" </dev/null && nga=$((nga + 1)); done
+    echo "    /usr/bin + /lib/x86_64-linux-gnu: $nga glibc program/library files ($(du -sh "$GA" | cut -f1))"
+fi
+# Minimal user/group databases for glibc's NSS (id, ls -l, whoami); kept if present.
+ETCTMP=$(mktemp -d)
+printf 'root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:user:/home/user:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n' > "$ETCTMP/passwd"
+printf 'root:x:0:\nuser:x:1000:\nnogroup:x:65534:\n' > "$ETCTMP/group"
+printf 'passwd: files\ngroup: files\nshadow: files\nhosts: files dns\nnetworks: files\nprotocols: files\nservices: files\n' > "$ETCTMP/nsswitch.conf"
+mmd -D s -i "$ROOTFS" ::/etc 2>/dev/null </dev/null || true
+for f in passwd group nsswitch.conf; do
+    mdir -i "$ROOTFS" "::/etc/$f" >/dev/null 2>&1 </dev/null || { mcopy -i "$ROOTFS" "$ETCTMP/$f" "::/etc/$f" </dev/null && echo "    /etc/$f"; }
+done
+rm -rf "$ETCTMP"
+
 # Networking config + CA bundle (HTTPS cert validation) + optional static curl.
 NETTMP=$(mktemp -d)
 printf "nameserver 10.0.2.3\n" > "$NETTMP/resolv.conf"
@@ -193,11 +216,11 @@ if [[ -n "$TCC_STAGE" && -x "$TCC_STAGE/bin/tcc.exe" ]]; then
     for f in "${TCC_RUNTIME[@]}"; do
         [[ -f "$TCC_STAGE/$f" ]] || die "TCC stage $TCC_STAGE lacks $f (rerun tests/tcc/build_tcc.sh)"
     done
-    mmd -i "$ROOTFS" ::/usr 2>/dev/null || true
-    mmd -i "$ROOTFS" ::/usr/lib 2>/dev/null || true
-    mmd -i "$ROOTFS" ::/usr/lib/tcc 2>/dev/null || true
-    mmd -i "$ROOTFS" ::/usr/include 2>/dev/null || true
-    mmd -i "$ROOTFS" ::/tmp 2>/dev/null || true
+    mmd -D s -i "$ROOTFS" ::/usr 2>/dev/null </dev/null || true
+    mmd -D s -i "$ROOTFS" ::/usr/lib 2>/dev/null </dev/null || true
+    mmd -D s -i "$ROOTFS" ::/usr/lib/tcc 2>/dev/null </dev/null || true
+    mmd -D s -i "$ROOTFS" ::/usr/include 2>/dev/null </dev/null || true
+    mmd -i "$ROOTFS" ::/tmp 2>/dev/null </dev/null || true
     mmd -D s -i "$ROOTFS" ::/home 2>/dev/null </dev/null || true
     mmd -D s -i "$ROOTFS" ::/home/user 2>/dev/null </dev/null || true
     mcopy -o -i "$ROOTFS" "$TCC_STAGE/bin/tcc.exe" ::/bin/tcc.exe
@@ -326,6 +349,11 @@ mcopy -o -i "$ROOTFS" "$blog" ::/BOOTLOG.OLD
 rm -f "$blog"
 rm -f "$readme"
 
+# Size check: the live system writes to this FAT32 root, keep room free.
+ROOT_FREE=$(mdir -i "$ROOTFS" :: </dev/null 2>/dev/null | grep 'bytes free' | sed 's/bytes free//; s/[^0-9]//g')
+MIN_FREE_MB=${MIN_FREE_MB:-48}
+echo "    rootfs free: $((${ROOT_FREE:-0} / 1048576)) MiB (minimum ${MIN_FREE_MB} MiB)"
+[[ -n $ROOT_FREE && $ROOT_FREE -ge $((MIN_FREE_MB * 1048576)) ]] || die "rootfs has less than ${MIN_FREE_MB} MiB free (${ROOT_FREE:-?} bytes): raise the live root size or set GLIBC_APPS=0"
 echo ">>> staging Limine ISO tree (same layout as os.iso)"
 rm -rf "$STAGING"
 mkdir -p "$STAGING/boot/limine" "$STAGING/EFI/BOOT"
