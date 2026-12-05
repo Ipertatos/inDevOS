@@ -50,10 +50,16 @@ static inline void bl_irq_restore(uint64_t f) {
     if (f & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
-void bootlog_putc(char c) {
-    uint64_t f = bl_irq_save();
-    bool lk = !bl_panic;
-    if (lk) spinlock_lock(&bl_lock);
+/* Incoming bytes are queued here so serial_putc never memmoves the 1 MiB
+ * RAM log or waits on a disk flush. Drained from bootlog_tick / flush /
+ * panic and before the log file is written. */
+#define BL_Q_CAP   65536u
+#define BL_Q_MASK  (BL_Q_CAP - 1u)
+static char bl_q[BL_Q_CAP];
+static uint32_t bl_q_r, bl_q_w;           /* free-running; used = w - r */
+static volatile uint32_t bl_q_overflow;   /* bytes dropped when the ring was full */
+
+static void bl_append_char(char c) {
     if (bl_len >= BL_CAP) {
         /* Full: keep the first 256 KB (early boot) and the newest part. */
         memmove(bl_buf + BL_KEEP, bl_buf + BL_KEEP + BL_DROP, BL_CAP - BL_KEEP - BL_DROP);
@@ -64,6 +70,30 @@ void bootlog_putc(char c) {
     }
     if (bl_len < bl_dirty) bl_dirty = bl_len;
     bl_buf[bl_len++] = c;
+}
+
+/* Move queued bytes into bl_buf. Safe in panic (no spinlock). */
+static void bl_q_drain(void) {
+    uint64_t f = bl_irq_save();
+    bool lk = !bl_panic;
+    if (lk) spinlock_lock(&bl_lock);
+    while (bl_q_r != bl_q_w) {
+        char c = bl_q[bl_q_r & BL_Q_MASK];
+        bl_q_r++;
+        bl_append_char(c);
+    }
+    if (lk) spinlock_unlock(&bl_lock);
+    bl_irq_restore(f);
+}
+
+void bootlog_putc(char c) {
+    uint64_t f = bl_irq_save();
+    bool lk = !bl_panic;
+    if (lk) spinlock_lock(&bl_lock);
+    if ((bl_q_w - bl_q_r) < BL_Q_CAP)
+        bl_q[bl_q_w++ & BL_Q_MASK] = c;
+    else
+        bl_q_overflow++;
     if (lk) spinlock_unlock(&bl_lock);
     bl_irq_restore(f);
 }
@@ -106,6 +136,7 @@ static bool bl_entry_still_ours(void) {
 }
 
 void bootlog_flush(void) {
+    bl_q_drain();
     if (!bl_on || bl_flushing) return;
     bl_flushing = true;
     static uint8_t chunk[BL_CHUNK * 512u];
@@ -178,6 +209,7 @@ void bootlog_flush_emergency(void) {
     if (!bl_on || busy) return;
     busy = 1;
     bl_panic = true;
+    bl_q_drain();
     uint32_t len = bl_len, from = bl_dirty;
     uint32_t end = len > bl_disk_len ? len : bl_disk_len;
     if (from == 0xFFFFFFFFu || from >= end || !bl_entry_still_ours()) { busy = 0; return; }
@@ -197,6 +229,7 @@ void bootlog_flush_emergency(void) {
 }
 
 void bootlog_tick(void) {
+    bl_q_drain();
     if (!bl_on || bl_dirty == 0xFFFFFFFFu) return;
     uint64_t now = hpet_get_ticks();
     /* every second for the first two minutes of uptime, then every 5 s */
@@ -206,6 +239,7 @@ void bootlog_tick(void) {
 
 void bootlog_stage(const char *name) {
     serial_printf("[stage] %s\n", name);
+    bl_q_drain();
     bootlog_flush();
 }
 
@@ -529,7 +563,8 @@ void bootlog_attach_usb(void) {
 }
 
 void bootlog_status(void) {
-    printf("bootlog: writing %s, boot #%u, %u bytes in RAM, %u on disk, %u flushes, %u errors\n",
+    bl_q_drain();
+    printf("bootlog: writing %s, boot #%u, %u bytes in RAM, %u on disk, %u flushes, %u errors, %u queue overflows, %u queued\n",
            bl_on ? bl_where : "RAM only", bl_boot_no, bl_len, bl_disk_len,
-           bl_flushes, bl_errors);
+           bl_flushes, bl_errors, bl_q_overflow, bl_q_w - bl_q_r);
 }
