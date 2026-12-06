@@ -4290,6 +4290,131 @@ static int t_fdshare_stress_pin(char *d, size_t n) {
     CHECK(!fsh_err, "stress_pin err=%d", fsh_err);
     R(PASS, "close vs poll/ioctl/lseek/fstat/recv/send on pipe, AF_UNIX, loopback, tty-like");
 }
+/* ===================== sig: signals wake wait4 ===================== */
+/* A process blocked in waitpid() must be woken by signals: SIGALRM with a
+ * SA_RESTART handler runs the handler and the wait still reaps the child;
+ * SIGTERM (default action), SIGKILL, and a SIGTERM handler that _exit()s
+ * end a waiter promptly even though its own child is still alive. */
+static void ww_term_exit(int s) { (void)s; _exit(7); }
+/* The waiter reports (pipe) once its handler is set and its child exists;
+ * poll() for it, so a signal never races the waiter's sigaction. */
+static pid_t ww_waiter(int handler, int *ww_ready) {
+    int pf[2]; if (pipe(pf)) return -1;
+    pid_t a = fork();
+    if (a == 0) {
+        close(pf[0]);
+        if (handler) { struct sigaction sa = {0}; sa.sa_handler = ww_term_exit; sa.sa_flags = SA_RESTART; sigaction(SIGTERM, &sa, NULL); }
+        pid_t b = fork();
+        if (b == 0) { msleep(2500); _exit(0); }
+        write(pf[1], "r", 1); close(pf[1]);
+        waitpid(b, NULL, 0);
+        _exit(0);
+    }
+    close(pf[1]);
+    struct pollfd q = { pf[0], POLLIN, 0 }; char c = 0;
+    *ww_ready = poll(&q, 1, 3000) == 1 && read(pf[0], &c, 1) == 1;
+    close(pf[0]);
+    return a;
+}
+static int t_sig_wait_wake(char *d, size_t n) {
+    struct sigaction sa = {0}, old; sa.sa_handler = on_sig; sa.sa_flags = SA_RESTART;
+    sigaction(SIGALRM, &sa, &old);
+    pid_t c = fork(); CHECKE(c >= 0, "fork");
+    if (c == 0) { msleep(1500); _exit(3); }
+    got_sig = 0; alarm(1); long long t0 = mono_ms(); int st = 0;
+    pid_t r = waitpid(c, &st, 0); long long el = mono_ms() - t0;
+    alarm(0); sigaction(SIGALRM, &old, NULL);
+    CHECK(r == c && got_sig == SIGALRM && WIFEXITED(st) && WEXITSTATUS(st) == 3 && el < 2500,
+          "SA_RESTART alarm during waitpid: r=%d sig=%d st=0x%x %lldms", (int)r, (int)got_sig, st, el);
+    static const struct { int sig, handler, want_sig, want_code; const char *what; } k[] = {
+        { SIGTERM, 0, SIGTERM, 0, "SIGTERM default" }, { SIGKILL, 0, SIGKILL, 0, "SIGKILL" },
+        { SIGTERM, 1, 0, 7, "SIGTERM handler _exit(7)" } };
+    long long worst = 0;
+    for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++) {
+        int rdy = 0; pid_t a = ww_waiter(k[i].handler, &rdy); CHECKE(a >= 0, "fork");
+        if (!rdy) { kill(a, SIGKILL); waitpid(a, NULL, 0); R(FAIL, "%s: waiter never got ready", k[i].what); }
+        msleep(100);                    /* let it block in waitpid */
+        t0 = mono_ms(); kill(a, k[i].sig); st = 0; r = waitpid(a, &st, 0); el = mono_ms() - t0;
+        if (el > worst) worst = el;
+        int ok = r == a && (k[i].want_sig ? (WIFSIGNALED(st) && WTERMSIG(st) == k[i].want_sig)
+                                         : (WIFEXITED(st) && WEXITSTATUS(st) == k[i].want_code));
+        CHECK(ok && el < 1500, "%s to a process blocked in waitpid: r=%d st=0x%x %lldms", k[i].what, (int)r, st, el);
+    }
+    R(PASS, "alarm+SA_RESTART reaped after handler; TERM/KILL/handler-exit end a waiter (worst %lldms)", worst);
+}
+
+/* ===================== git (unmodified glibc git, if installed) ===================== */
+static int git_run(char *out, size_t cap, int tmo, ...) {
+    char *argv[24]; int i = 0; va_list ap; va_start(ap, tmo);
+    argv[i++] = "/usr/bin/git";
+    while (i < 23) { char *a = va_arg(ap, char *); argv[i++] = a; if (!a) break; }
+    va_end(ap); argv[23] = NULL;
+    return run_capture(argv, out, cap, tmo);
+}
+static void git_env(void) {
+    setenv("HOME", tmpdir, 1); setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+    setenv("GIT_AUTHOR_NAME", "ostest", 1); setenv("GIT_AUTHOR_EMAIL", "ostest@indevos.test", 1);
+    setenv("GIT_COMMITTER_NAME", "ostest", 1); setenv("GIT_COMMITTER_EMAIL", "ostest@indevos.test", 1);
+    char *path = getenv("PATH"); if (!path || !strstr(path, "/usr/bin")) setenv("PATH", "/usr/bin:/bin", 1);
+}
+static void git_rmrf(const char *p) {
+    if (access("/bin/busybox.exe", X_OK)) return;
+    char out[128]; char *rm[] = { "/bin/busybox.exe", "rm", "-rf", (char *)p, NULL }; run_capture(rm, out, sizeof out, 20000);
+}
+static int t_git_local(char *d, size_t n) {
+    if (access("/usr/bin/git", X_OK)) R(SKIP, "/usr/bin/git not installed");
+    git_env();
+    static char out[2048]; char w[160], c1[160], c2[160], f[200], url[200];
+    tpath(w, sizeof w, "git_w"); tpath(c1, sizeof c1, "git_c1"); tpath(c2, sizeof c2, "git_c2");
+    git_rmrf(w); git_rmrf(c1); git_rmrf(c2);
+    int r = git_run(out, sizeof out, 20000, "--version", NULL);
+    CHECK(r == 0 && strstr(out, "git version"), "git --version -> %d: %.120s", r, out);
+    char ver[48]; snprintf(ver, sizeof ver, "%.40s", out); for (char *q = ver; *q; q++) if (*q == '\n') *q = 0;
+    r = git_run(out, sizeof out, 30000, "init", "-q", "-b", "master", w, NULL);
+    CHECK(r == 0, "git init -> %d: %.200s", r, out);
+    snprintf(f, sizeof f, "%s/a.txt", w); CHECKE(put_file(f, "OSTEST_GIT\n", 11) == 0, "write a.txt");
+    r = git_run(out, sizeof out, 30000, "-C", w, "add", "a.txt", NULL);
+    CHECK(r == 0, "git add -> %d: %.200s", r, out);
+    r = git_run(out, sizeof out, 30000, "-C", w, "commit", "-q", "-m", "ostest", NULL);
+    CHECK(r == 0, "git commit -> %d: %.200s", r, out);
+    r = git_run(out, sizeof out, 30000, "-C", w, "log", "--oneline", NULL);
+    CHECK(r == 0 && strstr(out, "ostest"), "git log -> %d: %.200s", r, out);
+    r = git_run(out, sizeof out, 30000, "-C", w, "status", "--porcelain", NULL);
+    CHECK(r == 0 && out[0] == 0, "git status -> %d: %.200s", r, out);
+    r = git_run(out, sizeof out, 60000, "clone", "-q", w, c1, NULL);           /* local: hardlink/copy path */
+    CHECK(r == 0, "git clone (local path) -> %d: %.200s", r, out);
+    snprintf(url, sizeof url, "file://%s", w);
+    r = git_run(out, sizeof out, 60000, "clone", "-q", url, c2, NULL);         /* upload-pack over pipes */
+    CHECK(r == 0, "git clone file:// -> %d: %.200s", r, out);
+    static char b[64]; snprintf(f, sizeof f, "%s/a.txt", c2); ssize_t g = get_file(f, b, sizeof b - 1);
+    CHECK(g == 11 && !memcmp(b, "OSTEST_GIT\n", 11), "file:// clone content (%zd bytes)", g);
+    git_rmrf(w); git_rmrf(c1); git_rmrf(c2);
+    R(PASS, "%s: init/add/commit/log/status, clone path + file://", ver);
+}
+/* Network clone: only when the harness serves a dumb-HTTP repo at
+ * http://10.0.2.2:<http-port>/hello.git (git update-server-info). */
+static int t_git_http(char *d, size_t n) {
+    if (access("/usr/bin/git", X_OK)) R(SKIP, "/usr/bin/git not installed");
+    struct sockaddr_in h = { .sin_family = AF_INET, .sin_port = htons(http_port) }; inet_pton(AF_INET, "10.0.2.2", &h.sin_addr);
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0 || connect(s, (void *)&h, sizeof(h)) != 0) { int e = errno; if (s >= 0) close(s); R(SKIP, "no host server 10.0.2.2:%d (%s)", http_port, strerror(e)); }
+    const char *q = "GET /hello.git/info/refs HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n"; writeall(s, q, strlen(q));
+    char hb[64] = ""; struct pollfd pf = { s, POLLIN, 0 }; ssize_t hr = 0;
+    if (poll(&pf, 1, 3000) == 1) hr = read(s, hb, sizeof hb - 1);
+    close(s); hb[hr > 0 ? hr : 0] = 0;
+    if (!strstr(hb, " 200")) R(SKIP, "harness has no /hello.git on 10.0.2.2:%d", http_port);
+    git_env();
+    static char out[2048]; char c[160], url[96], f[200];
+    tpath(c, sizeof c, "git_http"); git_rmrf(c);
+    snprintf(url, sizeof url, "http://10.0.2.2:%d/hello.git", http_port);
+    int r = git_run(out, sizeof out, 90000, "clone", "-q", url, c, NULL);
+    CHECK(r == 0, "git clone %s -> %d: %.200s", url, r, out);
+    snprintf(f, sizeof f, "%s/.git/HEAD", c); static char b[64];
+    CHECK(get_file(f, b, sizeof b - 1) > 0, "no .git/HEAD after clone");
+    git_rmrf(c);
+    R(PASS, "cloned %s", url);
+}
+
 static const struct test tests[] = {
 
 
@@ -4306,7 +4431,7 @@ static const struct test tests[] = {
     { "proc", "zombies", t_zombies, 15, 0 }, { "proc", "vfork", t_vfork, 10, 0 },
     { "sig", "kill_handler", t_sig_kill, 10, 0 }, { "sig", "sigchld", t_sigchld, 10, 0 }, { "sig", "sigpipe", t_sigpipe, 10, 0 },
     { "sig", "sigalrm", t_sigalrm, 10, 0 }, { "sig", "sigprocmask", t_sigmask, 10, 0 }, { "sig", "sigint_pgrp", t_sigint_pgrp, 10, 0 },
-    { "sig", "eintr", t_eintr, 10, 0 },
+    { "sig", "eintr", t_eintr, 10, 0 }, { "sig", "wait_wake", t_sig_wait_wake, 20, 0 },
     { "pipe", "basic", t_pipe_basic, 5, 0 }, { "pipe", "blocking", t_pipe_block, 10, 0 }, { "pipe", "large_8mb", t_pipe_large, 60, 0 },
     { "pipe", "concurrent", t_pipe_concurrent, 30, 0 }, { "pipe", "nonblock", t_pipe_nonblock, 15, 0 },
     { "fs", "rw_seek", t_fs_rw, 10, 0 }, { "fs", "append", t_fs_append, 10, 0 }, { "fs", "truncate", t_fs_truncate, 15, 0 },
@@ -4355,6 +4480,7 @@ static const struct test tests[] = {
     { "lxabi", "close_range", t_lx_close_range, 10, 0 }, { "lxabi", "xattr", t_lx_xattr, 10, 0 },
     { "lxabi", "capget", t_lx_capget, 10, 0 }, { "lxabi", "personality", t_lx_personality, 10, 0 },
     { "lxabi", "mincore", t_lx_mincore, 10, 0 },
+    { "git", "local", t_git_local, 180, 0 }, { "git", "http_clone", t_git_http, 120, 0 },
     { "tcc", "selfhost", t_tcc_selfhost, 400, 0 },
 };
 #define NTESTS (int)(sizeof(tests) / sizeof(tests[0]))

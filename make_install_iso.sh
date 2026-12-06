@@ -25,6 +25,9 @@ STAGING="iso_install"
 # Live root size. 80 MiB left only ~4.6 MiB free; 160 MiB leaves ~85 MiB
 # for files created on the live system (the ISO grows by the same 80 MiB).
 ROOTFS_MB=160
+# The glibc git/curl/openssl/make set (tests/dynlink/build_git_tools.sh, about
+# 25 MiB) gets 32 MiB more so the free-space minimum below still holds.
+[[ "${GIT_TOOLS:-1}" != 0 && -d tests/dynlink/build/git_tools/bin ]] && ROOTFS_MB=192
 
 # Real userspace tools (apps/*.c). Not demos or tests
 # (udp_test, tcp_test, sdl_user_demo, example_widgets_demo, herb_engine, ...).
@@ -146,6 +149,22 @@ if [[ "${GLIBC_APPS:-1}" != 0 && -d $GA/bin && -f $DYN/glibc/libc.so.6 ]]; then
     for f in "$GA"/lib/*; do [[ -f $f ]] && mcopy -o -i "$ROOTFS" "$f" "::/lib/x86_64-linux-gnu/$(basename "$f")" </dev/null && nga=$((nga + 1)); done
     for f in "$GA"/bin/*; do [[ -f $f ]] && mcopy -o -i "$ROOTFS" "$f" "::/usr/bin/$(basename "$f")" </dev/null && nga=$((nga + 1)); done
     echo "    /usr/bin + /lib/x86_64-linux-gnu: $nga glibc program/library files ($(du -sh "$GA" | cut -f1))"
+fi
+# Unmodified glibc git (+ git-core helpers and templates), curl, openssl,
+# make and getent with their libraries (tests/dynlink/build_git_tools.sh):
+# /usr/bin/<name>, /usr/lib/git-core, /usr/share/git-core/templates,
+# /usr/lib/ssl/openssl.cnf.  GIT_TOOLS=0 skips them.
+GT=$DYN/git_tools
+if [[ "${GIT_TOOLS:-1}" != 0 && -d $GT/bin && -f $DYN/glibc/libc.so.6 ]]; then
+    mmd -D s -i "$ROOTFS" ::/usr ::/usr/bin ::/usr/lib ::/usr/lib/git-core ::/usr/lib/ssl ::/usr/share ::/usr/share/git-core ::/lib ::/lib/x86_64-linux-gnu 2>/dev/null </dev/null || true
+    ngt=0
+    for f in "$GT"/lib/*; do [[ -f $f ]] && mcopy -o -i "$ROOTFS" "$f" "::/lib/x86_64-linux-gnu/$(basename "$f")" </dev/null && ngt=$((ngt + 1)); done
+    for f in "$GT"/bin/*; do [[ -f $f ]] && mcopy -o -i "$ROOTFS" "$f" "::/usr/bin/$(basename "$f")" </dev/null && ngt=$((ngt + 1)); done
+    for f in "$GT"/gitcore/*; do [[ -f $f ]] && mcopy -o -i "$ROOTFS" "$f" "::/usr/lib/git-core/$(basename "$f")" </dev/null && ngt=$((ngt + 1)); done
+    [[ -d $GT/templates ]] && mcopy -s -o -i "$ROOTFS" "$GT/templates" ::/usr/share/git-core/ </dev/null
+    [[ -f $GT/ssl/openssl.cnf ]] && mcopy -o -i "$ROOTFS" "$GT/ssl/openssl.cnf" ::/usr/lib/ssl/openssl.cnf </dev/null
+    [[ -f /etc/ssl/certs/ca-certificates.crt ]] && mcopy -o -i "$ROOTFS" /etc/ssl/certs/ca-certificates.crt ::/usr/lib/ssl/cert.pem </dev/null
+    echo "    /usr/bin/git curl openssl make + /usr/lib/git-core: $ngt glibc files ($(du -sh "$GT" | cut -f1))"
 fi
 # Minimal user/group databases for glibc's NSS (id, ls -l, whoami); kept if present.
 ETCTMP=$(mktemp -d)
