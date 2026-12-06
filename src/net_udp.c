@@ -523,6 +523,15 @@ int udp_pcb_rx_ready(udp_pcb_t *s) {
     return n;
 }
 
+/* Payload length of the oldest queued datagram (0 if none): FIONREAD. */
+int udp_pcb_next_len(udp_pcb_t *s) {
+    if (!s || !s->in_use) return 0;
+    klock(&udp_lock);
+    int n = s->rx_count ? (int)s->rx[s->rx_head].len : 0;
+    kunlock(&udp_lock);
+    return n;
+}
+
 void udp_pcb_close(udp_pcb_t *s) {
     if (!s) return;
     klock(&udp_lock);

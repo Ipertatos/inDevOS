@@ -30,6 +30,7 @@ int udp_pcb_sendto(udp_pcb_t *s, const uint8_t *data, uint16_t len,
 int udp_pcb_recvfrom(udp_pcb_t *s, uint8_t *buf, uint16_t len,
                      uint8_t src_ip[4], uint16_t *src_port);
 int udp_pcb_rx_ready(udp_pcb_t *s);
+int udp_pcb_next_len(udp_pcb_t *s);   /* FIONREAD: next datagram size */
 uint16_t udp_pcb_local_port(udp_pcb_t *s);
 void udp_pcb_close(udp_pcb_t *s);
 

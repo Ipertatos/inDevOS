@@ -177,7 +177,7 @@ enum {
     LX_setxattr = 188, LX_lsetxattr = 189, LX_fsetxattr = 190, LX_getxattr = 191,
     LX_lgetxattr = 192, LX_fgetxattr = 193, LX_listxattr = 194, LX_llistxattr = 195,
     LX_flistxattr = 196, LX_removexattr = 197, LX_lremovexattr = 198,
-    LX_fremovexattr = 199, LX_close_range = 436,
+    LX_fremovexattr = 199, LX_close_range = 436, LX_sendmmsg = 307,
 };
 
 /* ------------------------------------------------------------------------ */
@@ -2175,8 +2175,17 @@ static long lx_fcntl(process_t *p, long fd, long cmd, long arg) {
             uint64_t fl = files_lock(p->files);
             if (!proc_fds(p)[fd].in_use) { files_unlock(p->files, fl); { fd_put(&fde); return -EBADF; } }
             uint32_t k = proc_fds(p)[fd].flags;
+            int ty = proc_fds(p)[fd].fd_type;
             files_unlock(p->files, fl);
             long l = (k & O_RDWR) ? 2 : (k & O_WRONLY) ? 1 : 0;
+            /* pipes, sockets and anon-inode fds are created without access
+             * bits in .flags: a pipe write end is O_WRONLY on Linux and the
+             * others O_RDWR (glibc fdopen(fd, "w") checks this: git). */
+            if (!(k & (O_RDWR | O_WRONLY))) {
+                if (ty == FD_TYPE_PIPE_WRITE) l = 1;
+                else if (ty == FD_TYPE_SOCKET || ty == FD_TYPE_EVENTFD || ty == FD_TYPE_TIMERFD ||
+                         ty == FD_TYPE_SIGNALFD || ty == FD_TYPE_EPOLL || ty == FD_TYPE_INOTIFY) l = 2;
+            }
             if (fd <= 2 && lx_fd_is_tty(p, fd)) l = 2;
             if (k & O_APPEND)   l |= LX_O_APPEND;
             if (k & O_NONBLOCK) l |= LX_O_NONBLOCK;
@@ -4066,6 +4075,23 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
     case LX_removexattr: case LX_lremovexattr: case LX_fremovexattr:
         if (nr == LX_fremovexattr && !lx_fd_ok(p, (long)(int)a1)) return -EBADF;
         return -61;                             /* ENODATA */
+    case LX_sendmmsg: {
+        /* sendmmsg(fd, struct mmsghdr *vec, vlen, flags): one sendmsg per
+         * entry (struct msghdr is 56 bytes, then unsigned msg_len; 64 each).
+         * Returns how many were sent; an error only if the first fails. */
+        uint32_t vlen = (uint32_t)a3 > 1024 ? 1024 : (uint32_t)a3;
+        long sent = 0;
+        for (uint32_t i = 0; i < vlen; i++) {
+            linux_syscall_frame_t f2 = *fr;
+            f2.nr = LX_sendmsg; f2.a1 = a1; f2.a2 = a2 + (uint64_t)i * 64; f2.a3 = a4;
+            long w = lx_dispatch(&f2);
+            if (w < 0) return sent ? sent : w;
+            uint32_t ml = (uint32_t)w;
+            if (lx_put((void *)(a2 + (uint64_t)i * 64 + 56), &ml, 4)) return sent ? sent : -EFAULT;
+            sent++;
+        }
+        return sent;
+    }
     case LX_close_range: {
         /* close_range(first, last, flags): CLOSE_RANGE_UNSHARE = 2,
          * CLOSE_RANGE_CLOEXEC = 4.  Each fd goes through LX_close so device

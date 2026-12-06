@@ -5605,6 +5605,15 @@ int sys_ioctl(int fd, unsigned long request, void *arg) {
                 int value = 0;
                 if (fde.fd_type == FD_TYPE_PIPE_READ && fde.file_handle)
                     value = (int)pipe_available((pipe_t *)fde.file_handle);
+                else if (fde.fd_type == FD_TYPE_SOCKET && fde.file_handle) {
+                    /* UDP: size of the next datagram, as on Linux (glibc's
+                     * resolver allocates its answer buffer from this). */
+                    kernel_socket_t *ks = (kernel_socket_t *)fde.file_handle;
+                    if (ks->domain == 2 /* AF_INET */ && ks->type == 2 /* SOCK_DGRAM */ && ks->transport) {
+                        poll_network_once();
+                        value = udp_pcb_next_len((udp_pcb_t *)ks->transport);
+                    }
+                }
                 fd_put(&fde);
                 if (copy_to_user(arg, &value, sizeof(value)) != 0)
                     return -EFAULT;
