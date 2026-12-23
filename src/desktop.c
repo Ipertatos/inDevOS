@@ -22,6 +22,7 @@
 #include "files.h"
 #include "kterm.h"
 #include "settings_app.h"
+#include "welcome.h"
 #include "ktime.h"
 #include "render.h"
 #include "mem.h"
@@ -210,13 +211,35 @@ static const char *const dt_alt_doom[] = {
     NULL,
 };
 static const dt_dock_app_t dt_dock_apps[] = {
-    { "Note",     NULL, NULL,        notepad_open },
-    { "Term",     NULL, NULL,        dt_launch_terminal },
+    { "Editor",   NULL, NULL,        notepad_open },
+    { "Terminal", NULL, NULL,        dt_launch_terminal },
     { "Files",    NULL, NULL,        dt_launch_files },
     { "Settings", NULL, NULL,        dt_launch_settings },
     { "Doom",     "/bin/doom", dt_alt_doom, NULL },
 };
 #define DT_DOCK_COUNT ((int)(sizeof(dt_dock_apps) / sizeof(dt_dock_apps[0])))
+
+/* Start menu entries (the launcher).  @launch is a kernel app; otherwise
+ * @exec is a shortcut command line (same syntax as Exec= in .desktop files). */
+typedef struct { const char *label; int glyph; void (*launch)(void); const char *exec; } dt_start_app_t;
+static void dt_launch_browser(void);
+static const dt_start_app_t dt_start_apps[] = {
+    { "Web Browser",  5, dt_launch_browser,  NULL },
+    { "Files",        2, dt_launch_files,    NULL },
+    { "Terminal",     1, dt_launch_terminal, NULL },
+    { "Text Editor",  0, notepad_open,       NULL },
+    { "Image Viewer", 6, NULL,               "/bin/imgview.exe" },
+    { "Doom",         4, NULL,               "/bin/doom.exe" },
+    { "Settings",     3, dt_launch_settings, NULL },
+    { "Welcome",      7, welcome_open,       NULL },
+};
+#define DT_START_APPS  ((int)(sizeof(dt_start_apps) / sizeof(dt_start_apps[0])))
+#define DT_START_ITEMS (DT_START_APPS + 2)      /* + theme, about */
+static char dt_start_q[24];                     /* type-to-filter text */
+static int  dt_start_list(int *out);            /* visible entries, filtered */
+static void dt_start_set_open(bool open);
+static void dt_focus_top(void);
+static void dt_zoom_window(desktop_window_t *w);
 
 static inline void dt_putpixel(int x, int y, uint32_t c);
 static void dt_fill(uint32_t c, int x, int y, int w, int h);
@@ -237,6 +260,7 @@ static r_target_t dt_rt;
 static bool       dt_rt_ready;
 
 #define DT_DOCK_TILE    44
+#define DT_DOCK_TW      68      /* tile width: fits an 8-letter label */
 #define DT_DOCK_PAD     10
 #define DT_DOCK_H       56
 #define DT_DOCK_MARGIN  14
@@ -299,6 +323,8 @@ static int dt_count_click(int button, int x, int y) {
 static void dt_kapp_pointer(desktop_window_t *w, const desktop_ptr_event_t *ev) {
     if (!w || w->pid != 0) return;
     if (files_is_window(w)) { files_on_pointer(ev); return; }   /* all events */
+    if (welcome_is_window(w)) { welcome_on_pointer(ev); return; }
+    if (ev->type == DESKTOP_PTR_WHEEL && notepad_is_window(w)) { notepad_on_wheel(ev->wheel); return; }
     if (ev->type == DESKTOP_PTR_WHEEL) return;
     if (ev->type != DESKTOP_PTR_DOWN || ev->button != 1) return;
     if (notepad_is_window(w))
@@ -447,6 +473,11 @@ static bool dt_set_content_size(desktop_window_t *w, int nw, int nh) {
         process_gui_enqueue_by_pid(w->pid, &ev);
     }
     wm_dev_resized(w->id, nw, nh);
+    if (!w->pid) {          /* kernel apps repaint at the new size */
+        files_request_redraw(w);
+        welcome_request_redraw(w);
+        settings_app_request_redraw(w);
+    }
     return true;
 }
 
@@ -460,10 +491,10 @@ static void dt_save_restore_geom(desktop_window_t *w) {
 static void dt_restore_window(desktop_window_t *w) {
     dt_damage_window(w);
     if (w->minimized) {
+        /* A window minimized while maximized comes back maximized. */
         w->minimized = false;
         w->visible = true;
-    }
-    if (w->maximized) {
+    } else if (w->maximized) {
         w->maximized = false;
         w->x = w->restore_x;
         w->y = w->restore_y;
@@ -482,6 +513,7 @@ static void dt_minimize_window(desktop_window_t *w) {
     w->dragging = false;
     w->resize_edges = 0;
     dt_dirty = true;
+    dt_focus_top();         /* the next window down takes the keyboard */
 }
 
 static void dt_maximize_window(desktop_window_t *w) {
@@ -509,6 +541,32 @@ static void dt_maximize_window(desktop_window_t *w) {
     dt_dirty = true;
 }
 
+/* Topmost window that can take focus (desktop_lock held). */
+static desktop_window_t *dt_top_focusable(void) {
+    for (desktop_window_t *w = win_top; w; w = w->prev)
+        if (w->id && w->visible && !w->minimized && w->type != DESKTOP_WIN_POPUP)
+            return w;
+    return NULL;
+}
+
+static void dt_focus_top(void) {
+    klock(&desktop_lock);
+    desktop_window_t *w = dt_top_focusable();
+    kunlock(&desktop_lock);
+    if (w) desktop_focus_window(w);
+    else   desktop_unfocus_all();
+}
+
+/* Maximize button / title double-click: resizable windows get a real
+ * maximize (the app redraws at the new size); windows whose client cannot
+ * resize (Doom and other SDL programs) keep the scaled fullscreen mode. */
+static void dt_zoom_window(desktop_window_t *w) {
+    if (w->resizable && !w->fullscreen && (w->pid == 0 || wm_dev_owns_window(w->id)))
+        dt_maximize_window(w);
+    else
+        dt_toggle_fullscreen(w);
+}
+
 static int dt_resize_hit(const desktop_window_t *w, int mx, int my) {
     if (!w->resizable || w->maximized || w->minimized || !w->decorated)
         return 0;
@@ -528,7 +586,7 @@ static int dt_resize_hit(const desktop_window_t *w, int mx, int my) {
 
 static void dt_dock_geom(int scr_w, int scr_h, int *x, int *y, int *w, int *h) {
     *h = DT_DOCK_H;
-    *w = DT_DOCK_COUNT * DT_DOCK_TILE +
+    *w = DT_DOCK_COUNT * DT_DOCK_TW +
          (DT_DOCK_COUNT > 0 ? (DT_DOCK_COUNT - 1) * DESKTOP_DOCK_BTN_GAP : 0) +
          2 * DT_DOCK_PAD;
     if (*w > scr_w - 24) *w = scr_w - 24;
@@ -557,6 +615,10 @@ void desktop_gui_enqueue_key_sdl(int32_t keycode, bool pressed) {
     }
     if (settings_app_is_window(fw)) {
         settings_app_on_key(keycode, pressed);
+        return;
+    }
+    if (welcome_is_window(fw)) {
+        welcome_on_key(keycode, pressed);
         return;
     }
     if (!fw->pid) return;
@@ -1538,9 +1600,22 @@ static void dt_dock_spawn(int slot) {
     }
 }
 
+#define DT_CLOCK_W 176          /* "Wed 23 Dec 13:26:05" + margins */
 static void dt_fmt_clock(char *clock_buf) {
+    static const char wd[7][4] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char mo[12][4] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     rtc_time_t time = dt_panel_rtc_cache;
     int ci = 0;
+    if (time.month >= 1 && time.month <= 12 && time.day >= 1 && time.day <= 31) {
+        for (int i = 0; i < 3; i++) clock_buf[ci++] = wd[time.weekday % 7][i];
+        clock_buf[ci++] = ' ';
+        clock_buf[ci++] = time.day >= 10 ? (char)('0' + time.day / 10) : ' ';
+        clock_buf[ci++] = (char)('0' + time.day % 10);
+        clock_buf[ci++] = ' ';
+        for (int i = 0; i < 3; i++) clock_buf[ci++] = mo[time.month - 1][i];
+        clock_buf[ci++] = ' ';
+    }
     clock_buf[ci++] = '0' + (time.hour / 10);
     clock_buf[ci++] = '0' + (time.hour % 10);
     clock_buf[ci++] = ':';
@@ -1550,6 +1625,26 @@ static void dt_fmt_clock(char *clock_buf) {
     clock_buf[ci++] = '0' + (time.second / 10);
     clock_buf[ci++] = '0' + (time.second % 10);
     clock_buf[ci] = '\0';
+}
+
+/* Window tabs in the menubar: creation order (a tab does not jump when its
+ * window is raised), no popups, narrower when there are many.  Call with
+ * desktop_lock held. */
+static int dt_tabs(desktop_window_t **out, int scr_w, int *tab_w) {
+    int n = 0;
+    for (desktop_window_t *w = win_bottom; w; w = w->next) {
+        if ((!w->visible && !w->minimized) || w->type == DESKTOP_WIN_POPUP) continue;
+        int i = n++;
+        while (i > 0 && out[i - 1]->id > w->id) { out[i] = out[i - 1]; i--; }
+        out[i] = w;
+    }
+    int avail = scr_w - DT_CLOCK_W - (8 + DT_LOGO_W + 12);
+    int tw = n ? avail / n - 6 : 0;
+    if (tw > 148) tw = 148;
+    if (tw < 48) tw = 48;
+    int fit = avail / (tw + 6);
+    *tab_w = tw;
+    return n < fit ? n : fit;
 }
 
 static void dt_draw_menubar(int scr_w, int scr_h) {
@@ -1570,33 +1665,35 @@ static void dt_draw_menubar(int scr_w, int scr_h) {
 
     int bx = 8 + DT_LOGO_W + 12;
     int tab_y = (DESKTOP_MENUBAR_H - DT_TAB_H) / 2;
+    desktop_window_t *tabs[DESKTOP_MAX_WINDOWS];
+    int tab_w;
     klock(&desktop_lock);
-    for (desktop_window_t *w = win_bottom; w; w = w->next) {
-        if (!w->visible && !w->minimized) continue;
-        if (bx + DT_TAB_W > scr_w - 100) break;
+    int ntabs = dt_tabs(tabs, scr_w, &tab_w);
+    for (int ti = 0; ti < ntabs; ti++) {
+        desktop_window_t *w = tabs[ti];
         uint32_t bg = w->focused ? 0xFF1E2740 : 0xFF141824;
         if (w->minimized) bg = 0xFF0C1018;
         if (dt_rt_ready) {
-            r_fill(&dt_rt, bx, tab_y, DT_TAB_W, DT_TAB_H, bg);
+            r_fill(&dt_rt, bx, tab_y, tab_w, DT_TAB_H, bg);
             if (w->focused)
-                r_fill(&dt_rt, bx + 8, tab_y + DT_TAB_H - 3, DT_TAB_W - 16, 2, DT_COL_ACCENT);
+                r_fill(&dt_rt, bx + 8, tab_y + DT_TAB_H - 3, tab_w - 16, 2, DT_COL_ACCENT);
         } else {
-            dt_fill(bg, bx, tab_y, DT_TAB_W, DT_TAB_H);
+            dt_fill(bg, bx, tab_y, tab_w, DT_TAB_H);
         }
-        char label[13];
-        int i;
-        for (i = 0; i < 12 && w->title[i]; i++)
+        char label[20];
+        int i, lmax = (tab_w - 14) / 8;
+        for (i = 0; i < lmax && i < 19 && w->title[i]; i++)
             label[i] = w->title[i];
         label[i] = '\0';
         dt_draw_text(bx + 8, tab_y + 3, label,
                      w->focused ? DT_COL_TEXT_WHITE : DT_COL_TEXT_GRAY, scr_w, scr_h);
-        bx += DT_TAB_W + 6;
+        bx += tab_w + 6;
     }
     kunlock(&desktop_lock);
 
-    char clock_buf[16];
+    char clock_buf[32];
     dt_fmt_clock(clock_buf);
-    dt_draw_text(scr_w - 80, 8, clock_buf, DT_COL_TEXT_WHITE, scr_w, scr_h);
+    dt_draw_text(scr_w - 12 - 8 * (int)strlen(clock_buf), 8, clock_buf, DT_COL_TEXT_WHITE, scr_w, scr_h);
 }
 
 static const uint32_t dt_dock_tile_col[] = {
@@ -1634,20 +1731,21 @@ static void dt_draw_panel(int scr_w, int scr_h) {
         else if (dt_dock_apps[d].launch == dt_launch_settings)
             running = settings_app_is_open();
         if (dt_rt_ready) {
-            r_rrect(&dt_rt, tx, ty, DT_DOCK_TILE, DT_DOCK_TILE, 10, DT_COL_DOCK_BTN);
+            r_rrect(&dt_rt, tx, ty, DT_DOCK_TW, DT_DOCK_TILE, 10, DT_COL_DOCK_BTN);
             if (dt_dock_icon[d])
-                dt_blit_icon(tx + 8, ty + 4, 28, 28, dt_dock_icon[d],
+                dt_blit_icon(tx + (DT_DOCK_TW - 28) / 2, ty + 1, 28, 28, dt_dock_icon[d],
                              (int)dt_dock_icon_w[d], (int)dt_dock_icon_h[d]);
             else
-                dt_draw_dock_glyph(tx + 8, ty + 4, d, col);
-            r_text(&dt_rt, tx + 6, ty + 30, dt_dock_apps[d].label, DT_COL_TEXT_WHITE);
+                dt_draw_dock_glyph(tx + (DT_DOCK_TW - 28) / 2, ty + 1, d, col);
+            r_text(&dt_rt, tx + (DT_DOCK_TW - 8 * (int)strlen(dt_dock_apps[d].label)) / 2, ty + 28,
+                   dt_dock_apps[d].label, DT_COL_TEXT_WHITE);
             if (running)
-                r_circle(&dt_rt, tx + DT_DOCK_TILE / 2, ty + DT_DOCK_TILE - 5, 2, DT_COL_ACCENT);
+                r_fill(&dt_rt, tx + DT_DOCK_TW / 2 - 8, ty + DT_DOCK_TILE + 1, 16, 3, DT_COL_ACCENT);
         } else {
-            dt_fill(col, tx, ty, DT_DOCK_TILE, DT_DOCK_TILE);
+            dt_fill(col, tx, ty, DT_DOCK_TW, DT_DOCK_TILE);
             dt_draw_text(tx + 4, ty + 14, dt_dock_apps[d].label, DT_COL_TEXT_WHITE, scr_w, scr_h);
         }
-        tx += DT_DOCK_TILE + DESKTOP_DOCK_BTN_GAP;
+        tx += DT_DOCK_TW + DESKTOP_DOCK_BTN_GAP;
     }
 }
 
@@ -1696,6 +1794,29 @@ static void dt_launch_terminal(void) {
 
 static void dt_launch_files(void) {
     files_open();
+}
+
+/* NetSurf in its own terminal window (dhcp first, so it also works before
+ * the network is up).  /cdrom paths: live CD while / is an older disk. */
+static void dt_launch_browser(void) {
+    const char *pre = (!vfs_exists("/bin/netsurf") && vfs_exists("/cdrom/bin/netsurf")) ? "/cdrom" : "";
+    char cmd[176];
+    snprintf(cmd, sizeof(cmd),
+             "terminal-run dhcp -a; HOME=/tmp %s/bin/netsurf file://%s/etc/netsurf/start.html", pre, pre);
+    launch_exec_line("Web Browser", cmd);
+}
+void desktop_launch_browser(void) { dt_launch_browser(); }
+
+/* Autostart: main loop calls this once per pass (see kernel.c); it starts the
+ * desktop when the image has /etc/indevos/autostart-desktop. */
+void desktop_autostart_poll(void) {
+    static bool done;
+    if (done) return;
+    done = true;
+    if (!desktop_running && vfs_exists("/etc/indevos/autostart-desktop")) {
+        serial_puts("[desktop] autostart\n");
+        desktop_start();
+    }
 }
 
 static void dt_launch_settings(void) {
@@ -1787,19 +1908,24 @@ static void dt_launcher_spawn_default_app(void) {
 static void dt_menubar_click(int mx, int my, int scr_w, int scr_h) {
     (void)scr_h;
     if (mx >= 8 && mx < 8 + DT_LOGO_W && my >= 5 && my < 27) {
-        dt_start_open = !dt_start_open;
-        dt_start_hover = -1;
-        dt_dirty = true;
+        dt_start_set_open(!dt_start_open);
         return;
     }
     int bx = 8 + DT_LOGO_W + 12;
     int tab_y = (DESKTOP_MENUBAR_H - DT_TAB_H) / 2;
+    desktop_window_t *tabs[DESKTOP_MAX_WINDOWS];
+    int tab_w;
     klock(&desktop_lock);
-    for (desktop_window_t *w = win_bottom; w; w = w->next) {
-        if (!w->visible && !w->minimized) continue;
-        if (bx + DT_TAB_W > scr_w - 100) break;
-        if (dt_point_in_rect(mx, my, bx, tab_y, DT_TAB_W, DT_TAB_H)) {
+    int ntabs = dt_tabs(tabs, scr_w, &tab_w);
+    for (int ti = 0; ti < ntabs; ti++) {
+        desktop_window_t *w = tabs[ti];
+        if (dt_point_in_rect(mx, my, bx, tab_y, tab_w, DT_TAB_H)) {
             kunlock(&desktop_lock);
+            /* Tab of the active window: minimize it, like a taskbar. */
+            if (w->focused && !w->minimized && !w->fullscreen) {
+                dt_minimize_window(w);
+                return;
+            }
             /* Unminimize first so a minimized fullscreen window comes
              * back. A visible fullscreen tab click leaves fullscreen. */
             if (w->minimized)
@@ -1809,7 +1935,7 @@ static void dt_menubar_click(int mx, int my, int scr_w, int scr_h) {
             desktop_focus_window(w);
             return;
         }
-        bx += DT_TAB_W + 6;
+        bx += tab_w + 6;
     }
     kunlock(&desktop_lock);
 }
@@ -1821,11 +1947,11 @@ static void dt_dock_click(int mx, int my, int scr_w, int scr_h) {
     int tx = dx + DT_DOCK_PAD;
     int ty = dy + (dh - DT_DOCK_TILE) / 2;
     for (int d = 0; d < DT_DOCK_COUNT; d++) {
-        if (dt_point_in_rect(mx, my, tx, ty, DT_DOCK_TILE, DT_DOCK_TILE)) {
+        if (dt_point_in_rect(mx, my, tx, ty, DT_DOCK_TW, DT_DOCK_TILE)) {
             dt_dock_spawn(d);
             return;
         }
-        tx += DT_DOCK_TILE + DESKTOP_DOCK_BTN_GAP;
+        tx += DT_DOCK_TW + DESKTOP_DOCK_BTN_GAP;
     }
 }
 
@@ -1991,6 +2117,12 @@ static void dt_wm_apply_drag_resize(void) {
             w->y = dt_mouse_y - w->drag_off_y;
             if (w->y < DESKTOP_MENUBAR_H)
                 w->y = DESKTOP_MENUBAR_H;
+            {   /* keep part of the title bar reachable */
+                int sw = (int)fb_get_width(), sh = (int)fb_get_height();
+                if (w->y > sh - DESKTOP_TITLEBAR_H - 4) w->y = sh - DESKTOP_TITLEBAR_H - 4;
+                if (w->x > sw - 64) w->x = sw - 64;
+                if (w->x + w->content_w < 120) w->x = 120 - w->content_w;
+            }
             dt_damage_window(w);
             dt_grab_id = w->id;
             dt_dirty = true;
@@ -2156,15 +2288,8 @@ static void dt_deliver_client_pointer_events(bool btn1_down, bool btn1_up,
 }
 
 static void dt_wm_super_toggle(void) {
-    static bool prev_super;
-    bool now_super = keyboard_get_super();
-    if (now_super && !prev_super) {
-        dt_start_open = !dt_start_open;
-        dt_start_hover = -1;
-        dt_switcher_open = false;
-        dt_dirty = true;
-    }
-    prev_super = now_super;
+    /* The Super press arrives through desktop_handle_key(); toggling here as
+     * well closed the menu again in the same frame. */
 }
 
 /* ===================================================================
@@ -2551,6 +2676,7 @@ static const char *dt_basename(const char *p) {
 
 static void dt_dlg_do_delete(void) {
     char msg[96];
+    if (dt_dlg_isdir && files_delete_tree(dt_dlg_path)) return;   /* background job */
     const char *nm = dt_basename(dt_dlg_path);
     /* per-filesystem route: FAT32 keeps fat32_remove_empty_directory, exFAT has its own */
     int rc = dt_dlg_isdir ? vfs_rmdir(dt_dlg_path) : vfs_unlink(dt_dlg_path);
@@ -2592,6 +2718,7 @@ static void dt_dlg_do_rename(void) {
             if (dt_name_eq_ci(dt_lay[j].name, old))
                 kstrncpy(dt_lay[j].name, dt_dlg_text, VFS_MAX_NAME);
         snprintf(msg, sizeof(msg), "Renamed to %s", dt_dlg_text);
+        files_note_renamed(dt_dlg_path, np);
     } else {
         snprintf(msg, sizeof(msg), "Could not rename %s", old);
     }
@@ -2758,6 +2885,30 @@ static void dt_icon_menu_open(int idx, int x, int y) {
     dt_menu_open(x, y, dt_icon_menu_items,
                  (int)(sizeof(dt_icon_menu_items) / sizeof(dt_icon_menu_items[0])),
                  dt_icon_menu_cb);
+}
+
+/* Context menu and rename/delete dialogs for kernel apps (Files). */
+void desktop_context_menu(int x, int y, const char *const *items, int n, void (*cb)(int)) {
+    dt_menu_open(x, y, items, n, cb);
+}
+void desktop_client_origin(const desktop_window_t *w, int *x, int *y) {
+    int cw, ch;
+    dt_get_client_rect(w, x, y, &cw, &ch);
+}
+void desktop_ask_rename(const char *path, bool isdir) {
+    char msg[96], shown[32];
+    const char *nm = dt_basename(path);
+    if (strlen(nm) >= sizeof(dt_dlg_text)) { desktop_toast("This name is too long to edit here"); return; }
+    kstrncpy(shown, nm, sizeof(shown));
+    snprintf(msg, sizeof(msg), "New name for %s:", shown);
+    dt_dlg_open(DT_DLG_RENAME, "Rename", msg, nm, path, isdir);
+}
+void desktop_ask_delete(const char *path, bool isdir) {
+    char msg[96], shown[24];
+    kstrncpy(shown, dt_basename(path), sizeof(shown));
+    snprintf(msg, sizeof(msg), isdir ? "Delete %s and all in it? No undo."
+                                     : "Delete %s? This cannot be undone.", shown);
+    dt_dlg_open(DT_DLG_DELETE, isdir ? "Delete folder" : "Delete file", msg, NULL, path, isdir);
 }
 
 /** Sample mouse, run WM chrome/focus, drag/resize, and client routing. */
@@ -3079,12 +3230,16 @@ void desktop_composite_frame(void) {
     files_tick();
     kterm_tick();
     settings_app_tick();
+    welcome_tick();
     dt_reap_orphan_windows();
 
     bool any_window_dirty = false;
     klock(&desktop_lock);
     for (desktop_window_t *w = win_bottom; w; w = w->next) {
-        if (w->dirty) {
+        /* Clear the flag before drawing: a client on another CPU may present
+         * while this frame is rendered, and clearing afterwards lost that
+         * present (window stayed black until something else repainted it). */
+        if (__atomic_exchange_n(&w->dirty, false, __ATOMIC_ACQ_REL)) {
             any_window_dirty = true;
             int fx, fy, fw, fh;
             dt_win_frame(w, &fx, &fy, &fw, &fh);
@@ -3107,11 +3262,11 @@ void desktop_composite_frame(void) {
         dt_damage_add(dt_mouse_x - 1, dt_mouse_y - 1, 14, 20);
     }
     if (clock_changed) {
-        dt_damage_add(scr_w - 96, 0, 96, DESKTOP_MENUBAR_H);
+        dt_damage_add(scr_w - DT_CLOCK_W, 0, DT_CLOCK_W, DESKTOP_MENUBAR_H);
     }
     /* Full-screen only when the scene graph changed (create/destroy/focus).
      * Clicks and caret blinks use the accumulated dirty rects. */
-    bool full_damage = dt_dirty;
+    bool full_damage = __atomic_exchange_n(&dt_dirty, false, __ATOMIC_ACQ_REL);
 
     dt_last_mouse_x        = dt_mouse_x;
     dt_last_mouse_y        = dt_mouse_y;
@@ -3163,12 +3318,6 @@ void desktop_composite_frame(void) {
      * scanout never shows a half-composed frame. */
     for (int i = 0; i < nreg; i++)
         dt_render_region(regs[i].x0, regs[i].y0, regs[i].x1, regs[i].y1, scr_w, scr_h);
-    klock(&desktop_lock);
-    for (desktop_window_t *w = win_bottom; w; w = w->next)
-        w->dirty = false;
-    kunlock(&desktop_lock);
-
-    dt_dirty = false;
     dt_clip_clear();
 
     for (int i = 0; i < nreg; i++)
@@ -3265,11 +3414,85 @@ void desktop_theme_reload(void) {
 }
 
 static void dt_start_geom(int *x, int *y, int *w, int *h) {
-    int items = DT_DOCK_COUNT + 2;
     *x = 8;
     *y = DESKTOP_MENUBAR_H;
     *w = DT_START_W;
-    *h = 36 + items * DT_START_ITEM_H + DT_START_PAD;
+    *h = 36 + DT_START_ITEMS * DT_START_ITEM_H + DT_START_PAD;   /* fixed while filtering */
+}
+
+static const char *dt_start_label(int i) {
+    if (i < DT_START_APPS) return dt_start_apps[i].label;
+    if (i == DT_START_APPS)
+        return (settings_get_display() && settings_get_display()->theme == THEME_LIGHT)
+               ? "Theme: Light" : "Theme: Dark";
+    return "About inDevOS";
+}
+
+static bool dt_ci_contains(const char *s, const char *q) {
+    if (!q[0]) return true;
+    for (; *s; s++) {
+        int i = 0;
+        while (q[i] && s[i]) {
+            char a = s[i], b = q[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+            i++;
+        }
+        if (!q[i]) return true;
+    }
+    return false;
+}
+
+static int dt_start_list(int *out) {
+    int n = 0;
+    for (int i = 0; i < DT_START_ITEMS; i++)
+        if (dt_ci_contains(dt_start_label(i), dt_start_q)) out[n++] = i;
+    return n;
+}
+
+static void dt_start_set_open(bool open) {
+    dt_start_open = open;
+    dt_start_hover = -1;
+    dt_start_q[0] = '\0';
+    dt_dirty = true;
+    if (open) serial_puts("[start] menu open\n");
+}
+
+/* Keyboard in the start menu: arrows + Enter, or type to filter. */
+static bool dt_start_key(uint8_t sc) {
+    int vis[DT_START_ITEMS], n = dt_start_list(vis), pos = -1;
+    int ql = (int)strlen(dt_start_q);
+    for (int i = 0; i < n; i++) if (vis[i] == dt_start_hover) pos = i;
+    if (keyboard_get_alt()) return false;
+    if (sc == 0x48 || sc == 0x50) {
+        if (n == 0) return true;
+        pos = sc == 0x50 ? (pos + 1) % n : (pos <= 0 ? n - 1 : pos - 1);
+        dt_start_hover = vis[pos];
+        dt_dirty = true;
+        return true;
+    }
+    if (sc == 0x1C) {
+        if (n > 0) dt_start_activate(vis[pos < 0 ? 0 : pos]);
+        dt_dirty = true;
+        return true;
+    }
+    if (sc == 0x0E) {
+        if (ql > 0) dt_start_q[ql - 1] = '\0';
+        dt_start_hover = -1;
+        dt_dirty = true;
+        return true;
+    }
+    if (sc == 0x01) return false;           /* Esc: the common path closes it */
+    char c = ps2_translate2ascii(sc, false, false);
+    if (c >= ' ' && c < 127) {
+        if (ql < (int)sizeof(dt_start_q) - 1) { dt_start_q[ql] = c; dt_start_q[ql + 1] = '\0'; }
+        n = dt_start_list(vis);
+        dt_start_hover = n > 0 ? vis[0] : -1;
+        dt_dirty = true;
+        return true;
+    }
+    return false;
 }
 
 static int dt_collect_windows(desktop_window_t **out, int max) {
@@ -3427,6 +3650,30 @@ static void dt_draw_dock_glyph(int x, int y, int slot, uint32_t col) {
             r_circle(&dt_rt, x + 14, y + 14, 2, DT_COL_DOCK_BTN);
         }
         break;
+    case 5: /* globe */
+        if (dt_rt_ready) {
+            r_circle(&dt_rt, x + 14, y + 14, 9, 0xFF60A5FA);
+            r_fill(&dt_rt, x + 5, y + 13, 19, 1, 0xFFF8FAFC);
+            r_fill(&dt_rt, x + 14, y + 5, 1, 19, 0xFFF8FAFC);
+            r_fill(&dt_rt, x + 8, y + 9, 13, 1, 0xFFF8FAFC);
+            r_fill(&dt_rt, x + 8, y + 18, 13, 1, 0xFFF8FAFC);
+        }
+        break;
+    case 6: /* picture */
+        if (dt_rt_ready) {
+            r_rrect(&dt_rt, x + 4, y + 6, 20, 16, 2, 0xFF7DD3FC);
+            r_circle(&dt_rt, x + 9, y + 11, 2, 0xFFFBBF24);
+            for (int k = 0; k < 8; k++) {
+                r_fill(&dt_rt, x + 15 - k, y + 13 + k, 1 + 2 * k > 16 ? 16 : 1 + 2 * k, 1, 0xFF22C55E);
+            }
+        }
+        break;
+    case 7: /* welcome */
+        if (dt_rt_ready) {
+            r_circle(&dt_rt, x + 14, y + 14, 9, DT_COL_ACCENT);
+            r_text(&dt_rt, x + 10, y + 6, "?", 0xFF0B1020);
+        }
+        break;
     default: /* doom-ish */
         if (dt_rt_ready)
             r_circle(&dt_rt, x + 14, y + 14, 8, col);
@@ -3459,27 +3706,32 @@ static void dt_draw_start_menu(int scr_w, int scr_h) {
         r_rrect(&dt_rt, sx, sy, sw, sh, 10, DT_COL_SURFACE);
         r_rrect_outline(&dt_rt, sx, sy, sw, sh, 10, DT_COL_BORDER);
         r_fill(&dt_rt, sx + 10, sy + 10, 4, 16, DT_COL_ACCENT);
-        r_text(&dt_rt, sx + 20, sy + 10, "Start", DT_COL_TEXT_WHITE);
+        if (dt_start_q[0]) {
+            char q[40];
+            snprintf(q, sizeof(q), "Search: %s_", dt_start_q);
+            r_text(&dt_rt, sx + 20, sy + 10, q, DT_COL_ACCENT);
+        } else {
+            r_text(&dt_rt, sx + 20, sy + 10, "Start", DT_COL_TEXT_WHITE);
+            r_text(&dt_rt, sx + sw - 14 - 14 * 8, sy + 10, "type to search", DT_COL_TEXT_GRAY);
+        }
     } else {
         dt_fill(DT_COL_SURFACE, sx, sy, sw, sh);
         dt_draw_text(sx + 16, sy + 10, "Start", DT_COL_TEXT_WHITE, scr_w, scr_h);
     }
     int iy = sy + 34;
-    for (int i = 0; i < DT_DOCK_COUNT + 2; i++) {
+    int vis[DT_START_ITEMS], nvis = dt_start_list(vis);
+    if (nvis == 0)
+        dt_draw_text(sx + 18, iy + 6, "Nothing found", DT_COL_TEXT_GRAY, scr_w, scr_h);
+    for (int vi = 0; vi < nvis; vi++) {
+        int i = vis[vi];
         bool hover = (dt_start_hover == i);
         uint32_t bg = hover ? DT_COL_PANEL_ACTIVE : DT_COL_SURFACE;
         if (dt_rt_ready)
             r_rrect(&dt_rt, sx + 8, iy, sw - 16, DT_START_ITEM_H - 4, 6, bg);
-        const char *label;
-        if (i < DT_DOCK_COUNT)
-            label = dt_dock_apps[i].label;
-        else if (i == DT_DOCK_COUNT)
-            label = (settings_get_display() && settings_get_display()->theme == THEME_LIGHT)
-                    ? "Theme: Light" : "Theme: Dark";
-        else
-            label = "About inDevOS";
-        if (i < DT_DOCK_COUNT) {
-            dt_draw_dock_glyph(sx + 14, iy + 2, i, DT_COL_ACCENT);
+        const char *label = dt_start_label(i);
+        if (i < DT_START_APPS) {
+            dt_draw_dock_glyph(sx + 14, iy, dt_start_apps[i].glyph,
+                               dt_dock_tile_col[dt_start_apps[i].glyph % 5]);
             dt_draw_text(sx + 48, iy + 6, label, DT_COL_TEXT_WHITE, scr_w, scr_h);
         } else {
             dt_draw_text(sx + 18, iy + 6, label, DT_COL_TEXT_WHITE, scr_w, scr_h);
@@ -3520,12 +3772,15 @@ static void dt_draw_switcher(int scr_w, int scr_h) {
 
 static void dt_start_activate(int idx) {
     if (idx < 0) return;
-    if (idx < DT_DOCK_COUNT) {
-        dt_start_open = false;
-        dt_dock_spawn(idx);
+    if (idx < DT_START_APPS) {
+        const dt_start_app_t *a = &dt_start_apps[idx];
+        dt_start_set_open(false);
+        serial_printf("[start] launch '%s'\n", a->label);
+        if (a->launch) a->launch();
+        else launch_exec_line(a->label, a->exec);
         return;
     }
-    if (idx == DT_DOCK_COUNT) {
+    if (idx == DT_START_APPS) {
         char cur[16];
         if (settings_get("display.theme", cur, sizeof(cur)) != 0)
             cur[0] = 'd';
@@ -3540,6 +3795,7 @@ static void dt_start_activate(int idx) {
             "Alt-Tab   switch windows",
             "Super     start menu",
             "Alt-F4    close window",
+            "F11       fullscreen",
             "Ctrl+F1-F4 / Ctrl+Q  ttys",
             NULL
         };
@@ -3553,9 +3809,10 @@ static int dt_start_hit(int mx, int my) {
     dt_start_geom(&sx, &sy, &sw, &sh);
     if (!dt_point_in_rect(mx, my, sx, sy, sw, sh)) return -2;
     int iy = sy + 34;
-    for (int i = 0; i < DT_DOCK_COUNT + 2; i++) {
+    int vis[DT_START_ITEMS], nvis = dt_start_list(vis);
+    for (int i = 0; i < nvis; i++) {
         if (dt_point_in_rect(mx, my, sx + 8, iy, sw - 16, DT_START_ITEM_H - 4))
-            return i;
+            return vis[i];
         iy += DT_START_ITEM_H;
     }
     return -1;
@@ -3623,6 +3880,7 @@ void desktop_start(void) {
     }
     dt_refresh_desktop_icons();
     mouse_sync_screen_bounds();
+    welcome_first_run();
 
     desktop_thread = NULL;
     /* Taking over the display: damage the whole screen so the first frame
@@ -3655,6 +3913,7 @@ void desktop_stop(void) {
             files_on_window_destroyed(&windows[i]);
             kterm_on_window_destroyed(&windows[i]);
             settings_app_on_window_destroyed(&windows[i]);
+            welcome_on_window_destroyed(&windows[i]);
             if (windows[i].pixels) {
                 kfree(windows[i].pixels);
                 windows[i].pixels = NULL;
@@ -3778,6 +4037,7 @@ void desktop_destroy_window(desktop_window_t *win) {
     files_on_window_destroyed(win);
     kterm_on_window_destroyed(win);
     settings_app_on_window_destroyed(win);
+    welcome_on_window_destroyed(win);
 
     klock(&desktop_lock);
 
@@ -3795,19 +4055,20 @@ void desktop_destroy_window(desktop_window_t *win) {
     bool was_focused = win->focused;
     win->id = 0;
 
-    if (dt_grab_id == win->id) {
+    if (dt_grab_id == old_id) {
         dt_grab_id = 0;
     }
 
     /* Transfer focus to the new top window */
     if (was_focused) {
-        if (win_top) {
-            win_top->focused = true;
-            dt_focused_id = win_top->id;
+        desktop_window_t *top = dt_top_focusable();   /* not a minimized one */
+        if (top) {
+            top->focused = true;
+            dt_focused_id = top->id;
         } else {
             dt_focused_id = 0;
         }
-    } else if (dt_focused_id == win->id) {
+    } else if (dt_focused_id == old_id) {
         dt_focused_id = 0;
     }
 
@@ -3970,7 +4231,8 @@ bool desktop_focus_eats_keys(void) {
     if (!fw) return false;
     if (fw->pid != 0) return true;
     return notepad_is_window(fw) || files_is_window(fw) ||
-           kterm_is_window(fw) || settings_app_is_window(fw);
+           kterm_is_window(fw) || settings_app_is_window(fw) ||
+           welcome_is_window(fw);
 }
 
 void desktop_move_window(desktop_window_t *win, int x, int y) {
@@ -4115,7 +4377,7 @@ void desktop_handle_mouse(int mx, int my, uint8_t buttons) {
         return;
     }
     if (traffic == 2) {
-        dt_toggle_fullscreen(hit);
+        dt_zoom_window(hit);
         desktop_focus_window(hit);
         return;
     }
@@ -4139,7 +4401,7 @@ void desktop_handle_mouse(int mx, int my, uint8_t buttons) {
         my >= tby && my < tby + DESKTOP_TITLEBAR_H) {
         if (hit->id == dt_title_last_id && dt_ptr_clicks >= 2) {
             dt_title_last_id = 0;
-            dt_toggle_fullscreen(hit);
+            dt_zoom_window(hit);
             desktop_focus_window(hit);
             return;
         }
@@ -4168,11 +4430,14 @@ bool desktop_handle_key(uint8_t scancode, bool pressed) {
     if (dt_dlg_key(scancode, pressed)) return true;
 
     if (scancode == 0x5B && pressed) {
-        dt_start_open = !dt_start_open;
-        dt_start_hover = -1;
         dt_switcher_open = false;
-        dt_dirty = true;
+        dt_start_set_open(!dt_start_open);
         return true;
+    }
+    if (dt_start_open && pressed && dt_start_key(scancode)) return true;
+    if (scancode == 0x3C && pressed) {      /* F2: rename in Files */
+        desktop_window_t *fw = desktop_get_focused();
+        if (fw && files_is_window(fw)) { files_rename_selected(); return true; }
     }
 
     if (scancode == 0x38 && !pressed && dt_switcher_open) {

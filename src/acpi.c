@@ -174,7 +174,40 @@ bool acpi_s5_available(void) {
     return s5_parsed;
 }
 
+/* Flush everything that is still only in RAM before power goes away:
+ * VFS mounts (exFAT clears VolumeDirty), the FAT32 root (dirty FAT sectors +
+ * FSInfo), the ext root (superblock + group descriptors), the disks' own write
+ * caches, and the boot log file.  Runs with interrupts on, before the other
+ * CPUs are halted, so the AHCI/NVMe completion paths still work. */
+#include "storage.h"
+#include "bootlog.h"
+int system_sync_all(const char *why) {
+    static volatile int busy;
+    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQ_REL)) return 0;
+    extern int vfs_sync_all(void);
+    extern int fat32_sync(void);
+    extern int ext4_sync(void);
+    extern int fsck_ext4_mounted(void);
+    int rv = vfs_sync_all();
+    int rf = fat32_sync();
+    int re = fsck_ext4_mounted() ? ext4_sync() : 0;
+    int nd = 0;
+    for (int d = 0; d < MAX_STORAGE_DEVICES; d++) {
+        storage_device_t *dev = storage_get_device((uint8_t)d);
+        if (!dev || !dev->is_initialized || dev->optical) continue;
+        (void)storage_flush((uint8_t)d);
+        nd++;
+    }
+    if (!why || why[0] != 's')   /* sync(2) is frequent: stay quiet */
+    serial_printf("[shutdown] %s: filesystems synced (vfs=%d fat32=%d ext=%d, %d disk caches flushed)\n",
+                  why ? why : "sync", rv, rf, re, nd);
+    bootlog_flush();
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+    return (rv || rf || re) ? -1 : 0;
+}
+
 void acpi_shutdown(void) {
+    system_sync_all("poweroff");
     if (!fadt) {
         printf("ACPI: No FADT table - cannot shut down\n");
         return;
@@ -222,6 +255,7 @@ void acpi_shutdown(void) {
 }
 
 void acpi_reboot(void) {
+    system_sync_all("reboot");
     if (!fadt) {
         printf("ACPI: No FADT table - using fallback reboot\n");
         goto fallback;

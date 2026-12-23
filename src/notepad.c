@@ -13,7 +13,8 @@
 #include "utils.h"
 #include "../include/SDL.h"
 
-#define NP_MAX       32768
+#define NP_MAX       262144
+#define NP_LINES     16384      /* wrapped lines shown */
 #define NP_PATH_MAX  128
 #define NP_DEFAULT_PATH "/home/user/Documents/notes.txt"
 #define NP_WIN_W     640
@@ -58,6 +59,10 @@ static bool  np_ctrl;
 static bool  np_caret_on;
 static bool  np_need_draw;
 static uint64_t np_last_blink;
+static np_line_t np_lines[NP_LINES];   /* main loop only */
+static bool  np_wheel;        /* wheel moved the view: do not snap to the caret */
+static bool  np_confirm;      /* "discard changes?" was shown; next click does it */
+static bool  np_open_bad;     /* np_path could not be read: never overwrite it */
 
 extern uint32_t fb_get_width(void);
 extern uint32_t fb_get_height(void);
@@ -170,6 +175,8 @@ static void np_delete_range(int lo, int hi)
     np_cur = lo;
     np_sel = lo;
     np_modified = true;
+    np_confirm = false;
+    np_set_status(NULL);        /* "Saved" is stale once the text changes */
 }
 
 static void np_insert(const char *s, int n)
@@ -187,6 +194,8 @@ static void np_insert(const char *s, int n)
     np_sel = np_cur;
     np_buf[np_len] = '\0';
     np_modified = true;
+    np_confirm = false;
+    np_set_status(NULL);        /* "Saved" is stale once the text changes */
 }
 
 static void np_insert_char(char c)
@@ -202,10 +211,21 @@ static void np_new_doc(void)
     np_scroll = 0;
     np_buf[0] = '\0';
     np_modified = false;
+    np_open_bad = np_confirm = false;
     np_copy_path(NP_DEFAULT_PATH);
     np_set_status("New file");
     np_mode = NP_MODE_EDIT;
     np_request_draw();
+}
+
+/* True when the caller must stop: unsaved text and not confirmed yet. */
+static bool np_guard(void)
+{
+    if (!np_modified || np_confirm) return false;
+    np_confirm = true;
+    np_set_status("Unsaved changes! Repeat to discard");
+    np_request_draw();
+    return true;
 }
 
 static void np_do_open(void)
@@ -213,7 +233,8 @@ static void np_do_open(void)
     void *raw = NULL;
     int n = vfs_read_file_alloc(np_path, &raw, NP_MAX - 1);
     if (n < 0 || !raw) {
-        np_set_status("Open failed");
+        np_open_bad = true;
+        np_set_status(n == -27 /* EFBIG */ ? "File is too big for this editor" : "Open failed");
         np_request_draw();
         return;
     }
@@ -229,6 +250,7 @@ static void np_do_open(void)
     np_sel = 0;
     np_scroll = 0;
     np_modified = false;
+    np_open_bad = np_confirm = false;
     kfree(raw);
     np_set_status("Opened");
     np_mode = NP_MODE_EDIT;
@@ -239,14 +261,20 @@ static void np_do_save(void)
 {
     if (np_path[0] == '\0')
         np_copy_path(NP_DEFAULT_PATH);
+    if (np_open_bad && vfs_exists(np_path)) {
+        np_set_status("Not saved: pick another file name");
+        np_request_draw();
+        return;
+    }
     if (vfs_ensure_parent(np_path) < 0) {
         np_set_status("Cannot create folders");
         np_request_draw();
         return;
     }
     if (vfs_write_file(np_path, np_buf, (uint32_t)np_len) == 0) {
-        np_modified = false;
+        np_modified = np_open_bad = np_confirm = false;
         np_set_status("Saved");
+        desktop_icons_changed();
     } else {
         np_set_status("Save failed");
     }
@@ -292,8 +320,8 @@ static void np_move_h(int dir, bool extend)
 
 static void np_move_v(int dir, bool extend)
 {
-    np_line_t lines[1024];
-    int n = np_build_lines(lines, 1024);
+    np_line_t *lines = np_lines;
+    int n = np_build_lines(lines, NP_LINES);
     int li = np_line_at(np_cur, lines, n);
     int col = np_cur - lines[li].start;
     li += dir;
@@ -368,9 +396,9 @@ static void np_redraw(void)
                     np_mode == NP_MODE_PATH ? NP_COL_ACCENT : NP_COL_LINE);
     r_text(&t, path_x + 6, 10, np_path, NP_COL_TEXT);
 
-    np_line_t lines[1024];
-    int nlines = np_build_lines(lines, 1024);
-    np_ensure_caret_visible(lines, nlines);
+    np_line_t *lines = np_lines;
+    int nlines = np_build_lines(lines, NP_LINES);
+    if (!np_wheel) np_ensure_caret_visible(lines, nlines);
 
     int rows = np_vis_rows();
     int text_y = NP_TOOL_H + 4;
@@ -456,7 +484,7 @@ void notepad_open(void)
     if (x < 16) x = 16;
     if (y < 40) y = 40;
 
-    np_win = desktop_create_window(0, x, y, NP_WIN_W, NP_WIN_H, "Notepad");
+    np_win = desktop_create_window(0, x, y, NP_WIN_W, NP_WIN_H, "Text Editor");
     if (!np_win) {
         serial_puts("[notepad] could not create window\n");
         return;
@@ -499,6 +527,8 @@ void notepad_on_key(int32_t keycode, bool pressed)
         return;
     }
     if (!pressed) return;
+    np_wheel = false;
+    if (!np_ctrl) np_confirm = false;
 
     if (np_mode == NP_MODE_PATH) {
         if (keycode == SDLK_RETURN || keycode == SDLK_KP_ENTER) {
@@ -534,8 +564,8 @@ void notepad_on_key(int32_t keycode, bool pressed)
 
     if (np_ctrl) {
         if (keycode == 's') { np_do_save(); return; }
-        if (keycode == 'o') { np_do_open(); return; }
-        if (keycode == 'n') { np_new_doc(); return; }
+        if (keycode == 'o') { if (!np_guard()) np_do_open(); return; }
+        if (keycode == 'n') { if (!np_guard()) np_new_doc(); return; }
         if (keycode == 'c') { np_copy_sel(); return; }
         if (keycode == 'x') {
             np_copy_sel();
@@ -576,8 +606,8 @@ void notepad_on_key(int32_t keycode, bool pressed)
     if (keycode == SDLK_UP)    { np_move_v(-1, np_shift); np_request_draw(); return; }
     if (keycode == SDLK_DOWN)  { np_move_v(1, np_shift); np_request_draw(); return; }
     if (keycode == SDLK_HOME) {
-        np_line_t lines[1024];
-        int n = np_build_lines(lines, 1024);
+        np_line_t *lines = np_lines;
+        int n = np_build_lines(lines, NP_LINES);
         int li = np_line_at(np_cur, lines, n);
         np_cur = lines[li].start;
         if (!np_shift) np_sel = np_cur;
@@ -585,8 +615,8 @@ void notepad_on_key(int32_t keycode, bool pressed)
         return;
     }
     if (keycode == SDLK_END) {
-        np_line_t lines[1024];
-        int n = np_build_lines(lines, 1024);
+        np_line_t *lines = np_lines;
+        int n = np_build_lines(lines, NP_LINES);
         int li = np_line_at(np_cur, lines, n);
         np_cur = lines[li].start + lines[li].len;
         if (!np_shift) np_sel = np_cur;
@@ -607,10 +637,11 @@ void notepad_on_key(int32_t keycode, bool pressed)
 void notepad_on_mouse(int rx, int ry, bool down)
 {
     if (!notepad_is_open() || !down) return;
+    np_wheel = false;
 
     if (ry < NP_TOOL_H) {
-        if (rx >= 8 && rx < 60) { np_new_doc(); return; }
-        if (rx >= 64 && rx < 116) { np_do_open(); return; }
+        if (rx >= 8 && rx < 60) { if (!np_guard()) np_new_doc(); return; }
+        if (rx >= 64 && rx < 116) { if (!np_guard()) np_do_open(); return; }
         if (rx >= 120 && rx < 172) { np_do_save(); return; }
         if (rx >= 180) {
             np_mode = NP_MODE_PATH;
@@ -623,8 +654,8 @@ void notepad_on_mouse(int rx, int ry, bool down)
         return;
 
     np_mode = NP_MODE_EDIT;
-    np_line_t lines[1024];
-    int nlines = np_build_lines(lines, 1024);
+    np_line_t *lines = np_lines;
+    int nlines = np_build_lines(lines, NP_LINES);
     int row = (ry - NP_TOOL_H - 4) / NP_LINE_H;
     int li = np_scroll + row;
     if (li < 0) li = 0;
@@ -635,6 +666,19 @@ void notepad_on_mouse(int rx, int ry, bool down)
     np_cur = lines[li].start + col;
     if (!np_shift) np_sel = np_cur;
     np_caret_on = true;
+    np_request_draw();
+}
+
+/* Wheel: positive = up, 3 lines per step (moves the view, not the caret). */
+void notepad_on_wheel(int steps)
+{
+    if (!notepad_is_open() || !steps) return;
+    np_line_t *lines = np_lines;
+    int max = np_build_lines(lines, NP_LINES) - 1;
+    np_scroll -= steps * 3;
+    if (np_scroll > max) np_scroll = max;
+    if (np_scroll < 0) np_scroll = 0;
+    np_wheel = true;
     np_request_draw();
 }
 
@@ -659,12 +703,19 @@ bool notepad_tick(void)
 void notepad_open_path(const char *path)
 {
     if (np_modified && np_win && np_win->id) {
-        desktop_toast("Notepad has unsaved changes; save first (Ctrl+S)");
+        desktop_toast("The editor has unsaved changes; save first (Ctrl+S)");
         desktop_focus_window(np_win);
         return;
     }
     np_copy_path(path);
     notepad_open();
     np_do_open();
+    if (np_open_bad) {      /* never show another file's text under this name */
+        char st[80];
+        kstrncpy(st, np_status, sizeof(st));
+        desktop_toast(st);
+        np_new_doc();
+        np_set_status(st);
+    }
     serial_printf("[notepad] open %s (%d bytes)\n", np_path, np_len);
 }

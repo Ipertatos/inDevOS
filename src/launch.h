@@ -18,6 +18,8 @@ enum {
  *  pid (>0), 0 when a kernel app / action handled it, <0 on failure (a toast
  *  explains why). */
 int  launch_open_path(const char *path, bool is_dir);
+/** Run a shortcut command line (the Exec= syntax of .desktop files). */
+int  launch_exec_line(const char *name, const char *exec);
 /** Icon class for a name (by extension) or a folder. */
 int  launch_icon_for(const char *name, bool is_dir);
 /** .desktop shortcut: label (Name=, else the file name) and icon class

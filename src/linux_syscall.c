@@ -3121,9 +3121,27 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
         if ((r = lx_sigmask_enter(p, (const void *)a4, (size_t)a5, &om, &ms_set))) return r;
         return lx_sigmask_leave(p, sys_poll((pollfd_t *)a1, (unsigned)a2, ms), om, ms_set);
     }
-    case LX_fsync: case LX_fdatasync: case LX_sync:
+    case LX_fsync: case LX_fdatasync:
         vfs_sync_all();                         /* exFAT: flush + clear VolumeDirty */
         return 0;
+    case LX_sync: {
+        extern int system_sync_all(const char *why);
+        system_sync_all("sync");
+        return 0;
+    }
+    case 169: {                                 /* reboot(2) */
+        extern void acpi_shutdown(void);
+        extern void acpi_reboot(void);
+        extern int system_sync_all(const char *why);
+        if ((uint32_t)a1 != 0xfee1deadu) return -EINVAL;
+        switch ((uint32_t)a3) {
+        case 0x4321FEDCu: acpi_shutdown(); return -EIO;     /* POWER_OFF */
+        case 0x01234567u: acpi_reboot();   return -EIO;     /* RESTART */
+        case 0xCDEF0123u: system_sync_all("halt"); return 0; /* HALT: sync only */
+        case 0x89ABCDEFu: case 0u: return 0;                /* CAD on/off */
+        default: return -EINVAL;
+        }
+    }
 
     /* ---- metadata / paths ---- */
     case LX_stat: case LX_lstat:

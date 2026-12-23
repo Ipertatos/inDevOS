@@ -15,7 +15,6 @@
 #include "cpu.h"    
 #include "pci.h"    
 #include "sound.h"
-#include "paratrooper.h"
 #include "e1000.h"
 #include "rtl8139.h"
 #include "net_device.h"
@@ -344,7 +343,6 @@ void kmain(void) {
         irq_trace_report("50 ms after first sti");
     }
     
-    //PlayWAV(44100, fsize, file);
     //rtl8169_init();
 
 

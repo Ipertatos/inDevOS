@@ -20,8 +20,8 @@ extern int printf(const char *fmt, ...);
 #define ENAMETOOLONG 36
 #endif
 
-#define TMPFS_MAX_NODES   1024
-#define TMPFS_MAX_NAME    64
+#define TMPFS_MAX_NODES   4096     /* a small git clone needs several hundred */
+#define TMPFS_MAX_NAME    96
 /* File data lives in fixed 64 KiB chunks (no large contiguous kalloc, no
  * realloc+copy).  Old code capped every file at 64 KiB and the fs at 64
  * nodes: `cp sdltest(1.45 MB) /tmp` failed with ENOSPC. */
@@ -67,6 +67,11 @@ typedef struct tmpfs_handle {
 static tmpfs_node_t nodes[TMPFS_MAX_NODES];
 static tmpfs_inode_t inodes[TMPFS_MAX_NODES];
 static int tmpfs_ready;
+/* Several mounts can share this filesystem (/tmp and, on the live CD,
+ * /home/user): fs_data is the node index of the mount's root.  Every path
+ * operation sets it first; they all run under the VFS lock. */
+static int tmpfs_root;
+#define TMPFS_ENTER(fs) (tmpfs_root = (fs) ? (int)(uintptr_t)(fs)->fs_data : 0)
 static uint64_t tmpfs_limit_bytes;   /* size cap, set at mount from RAM */
 static uint64_t tmpfs_used_bytes;    /* chunk bytes allocated */
 
@@ -220,7 +225,7 @@ static int tmpfs_lookup(const char *rel_path, int create_dirs, int create_file,
     if (!tmpfs_ready) tmpfs_init_root();
     if (!rel_path) rel_path = "";
     while (*rel_path == '/') rel_path++;
-    int cur = 0;
+    int cur = tmpfs_root;
     if (!rel_path[0])
         return want_dir ? cur : -ENOENT;
 
@@ -269,7 +274,7 @@ static int tmpfs_lookup(const char *rel_path, int create_dirs, int create_file,
 }
 /* any entry (file, dir or link) */
 static int tmpfs_lookup_any(const char *rel) {
-    if (!rel || !rel[0]) return 0;
+    if (!rel || !rel[0]) return tmpfs_root;
     int i = tmpfs_lookup(rel, 0, 0, 0);
     if (i < 0 && i != -ENOTDIR && i != -ENAMETOOLONG) {
         int j = tmpfs_lookup(rel, 0, 0, 1);
@@ -291,13 +296,13 @@ static int tmpfs_parent(const char *rel, char *leaf) {
     const char *nm = slash ? slash + 1 : t;
     if (strlen(nm) >= TMPFS_MAX_NAME) return -ENAMETOOLONG;
     kstrncpy(leaf, nm, TMPFS_MAX_NAME);
-    if (!slash) { if (!tmpfs_ready) tmpfs_init_root(); return 0; }
+    if (!slash) { if (!tmpfs_ready) tmpfs_init_root(); return tmpfs_root; }
     *slash = 0;
     return tmpfs_lookup(t, 0, 0, 1);
 }
 
 static void *tmpfs_open(struct vfs_filesystem *fs, const char *rel_path, uint32_t flags) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     int idx = tmpfs_lookup(rel_path, 0, 0, 0);
     if (idx < 0 && (flags & VFS_O_CREATE))
         idx = tmpfs_lookup(rel_path, 1, 1, 0);
@@ -325,7 +330,7 @@ static tmpfs_inode_t *tmpfs_hin(void *handle) {
 }
 
 static int tmpfs_close(struct vfs_filesystem *fs, void *handle) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     if (!handle) return 0;
     tmpfs_handle_t *h = (tmpfs_handle_t *)handle;
     tmpfs_inode_t *in = tmpfs_hin(handle);
@@ -338,7 +343,7 @@ static int tmpfs_close(struct vfs_filesystem *fs, void *handle) {
 }
 
 static int tmpfs_read(struct vfs_filesystem *fs, void *handle, void *buffer, uint32_t size) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     tmpfs_handle_t *h = (tmpfs_handle_t *)handle;
     tmpfs_inode_t *n = tmpfs_hin(handle);
     if (!n) return -EBADF;
@@ -361,7 +366,7 @@ static int tmpfs_read(struct vfs_filesystem *fs, void *handle, void *buffer, uin
 }
 
 static int tmpfs_write(struct vfs_filesystem *fs, void *handle, const void *buffer, uint32_t size) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     tmpfs_handle_t *h = (tmpfs_handle_t *)handle;
     tmpfs_inode_t *n = tmpfs_hin(handle);
     if (!n) return -EBADF;
@@ -402,9 +407,10 @@ static int tmpfs_set_len(tmpfs_inode_t *n, uint64_t len) {
 }
 
 static int tmpfs_rename(struct vfs_filesystem *fs, const char *old_rel, const char *new_rel) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     int src = tmpfs_lookup_any(old_rel);
-    if (src <= 0) return src < 0 ? src : -EBUSY;
+    if (src < 0) return src;
+    if (src == tmpfs_root) return -EBUSY;
     char leaf[TMPFS_MAX_NAME];
     int dparent = tmpfs_parent(new_rel, leaf);
     if (dparent == -EEXIST) return -EBUSY;
@@ -429,17 +435,17 @@ static int tmpfs_rename(struct vfs_filesystem *fs, const char *old_rel, const ch
 }
 
 static int tmpfs_rmdir(struct vfs_filesystem *fs, const char *rel_path) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     int idx = tmpfs_lookup(rel_path, 0, 0, 1);
     if (idx < 0) return idx;
-    if (idx == 0) return -EBUSY;
+    if (idx == tmpfs_root) return -EBUSY;
     if (tmpfs_has_children(idx)) return -ENOTEMPTY;
     tmpfs_drop_node(idx);
     return 0;
 }
 
 static int tmpfs_seek(struct vfs_filesystem *fs, void *handle, int32_t offset, int whence) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     tmpfs_handle_t *h = (tmpfs_handle_t *)handle;
     tmpfs_inode_t *n = tmpfs_hin(handle);
     if (!n) return -EBADF;
@@ -454,7 +460,7 @@ static int tmpfs_seek(struct vfs_filesystem *fs, void *handle, int32_t offset, i
 }
 
 static int tmpfs_get_size(struct vfs_filesystem *fs, void *handle) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     tmpfs_inode_t *n = tmpfs_hin(handle);
     if (!n) return -EBADF;
     return (int)n->size;
@@ -462,7 +468,7 @@ static int tmpfs_get_size(struct vfs_filesystem *fs, void *handle) {
 
 static int tmpfs_readdir(struct vfs_filesystem *fs, const char *rel_path,
                          vfs_dirent_t *entries, uint32_t max_entries) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     int idx = tmpfs_lookup(rel_path ? rel_path : "", 0, 0, 1);
     if (idx < 0) return idx;
     uint32_t count = 0;
@@ -479,39 +485,39 @@ static int tmpfs_readdir(struct vfs_filesystem *fs, const char *rel_path,
 }
 
 static int tmpfs_create(struct vfs_filesystem *fs, const char *rel_path) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     int idx = tmpfs_lookup(rel_path, 1, 1, 0);
     return idx < 0 ? idx : 0;
 }
 
 static int tmpfs_mkdir(struct vfs_filesystem *fs, const char *rel_path) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     int idx = tmpfs_lookup(rel_path, 1, 0, 1);
     return idx < 0 ? idx : 0;
 }
 
 static int tmpfs_unlink(struct vfs_filesystem *fs, const char *rel_path) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     int idx = tmpfs_lookup(rel_path, 0, 0, 0);
     if (idx < 0) {
         idx = tmpfs_lookup(rel_path, 0, 0, 1);
         if (idx < 0) return idx;
         if (tmpfs_has_children(idx)) return -EBUSY;
     }
-    if (idx == 0) return -EBUSY;
+    if (idx == tmpfs_root) return -EBUSY;
     tmpfs_drop_node(idx);
     return 0;
 }
 
 static int tmpfs_exists(struct vfs_filesystem *fs, const char *rel_path) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     if (!rel_path || !rel_path[0]) return 1;
     return tmpfs_lookup_any(rel_path) >= 0 ? 1 : 0;
 }
 
 /* lstat semantics: a symlink reports itself (the VFS resolver follows) */
 static int tmpfs_stat(struct vfs_filesystem *fs, const char *rel_path, struct vfs_stat *st) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     if (!st) return -EINVAL;
     int idx = tmpfs_lookup_any(rel_path);
     if (idx < 0) return idx;
@@ -540,7 +546,7 @@ static int tmpfs_stat(struct vfs_filesystem *fs, const char *rel_path, struct vf
 }
 
 static int tmpfs_truncate(struct vfs_filesystem *fs, const char *rel_path, uint64_t len) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     int idx = tmpfs_lookup(rel_path, 0, 0, 0);
     if (idx < 0) return idx;
     if (tmpfs_isdir(idx)) return -EISDIR;
@@ -549,14 +555,14 @@ static int tmpfs_truncate(struct vfs_filesystem *fs, const char *rel_path, uint6
 }
 
 static int tmpfs_ftruncate(struct vfs_filesystem *fs, void *handle, uint64_t len) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     tmpfs_inode_t *n = tmpfs_hin(handle);
     if (!n) return -EBADF;
     return tmpfs_set_len(n, len);
 }
 
 static int tmpfs_readlink(struct vfs_filesystem *fs, const char *rel_path, char *buf, uint32_t cap) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     if (!rel_path || !rel_path[0]) return -EINVAL;
     int idx = tmpfs_lookup_any(rel_path);
     if (idx < 0) return idx;
@@ -568,7 +574,7 @@ static int tmpfs_readlink(struct vfs_filesystem *fs, const char *rel_path, char 
 }
 
 static int tmpfs_symlink(struct vfs_filesystem *fs, const char *rel_path, const char *target) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     size_t tl = strlen(target);
     if (!tl) return -ENOENT;
     if (tl > TMPFS_LINK_MAX) return -ENAMETOOLONG;
@@ -589,7 +595,7 @@ static int tmpfs_symlink(struct vfs_filesystem *fs, const char *rel_path, const 
 }
 
 static int tmpfs_link(struct vfs_filesystem *fs, const char *old_rel, const char *new_rel) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     int src = tmpfs_lookup_any(old_rel);
     if (src < 0) return src;
     if (tmpfs_isdir(src)) return -EPERM;
@@ -606,7 +612,7 @@ static int tmpfs_link(struct vfs_filesystem *fs, const char *old_rel, const char
 
 static int tmpfs_setattr(struct vfs_filesystem *fs, const char *rel_path, int what,
                          uint32_t mode, uint32_t uid, uint32_t gid) {
-    (void)fs;
+    TMPFS_ENTER(fs);
     int idx = tmpfs_lookup_any(rel_path);
     if (idx < 0) return idx;
     tmpfs_inode_t *in = NI(idx);
@@ -646,6 +652,56 @@ static vfs_fs_ops_t tmpfs_ops = {
 
 struct vfs_fs_ops *tmpfs_get_ops(void) { return &tmpfs_ops; }
 
+/* ---- live CD home ---------------------------------------------------------
+ * The CD root is read-only, so nothing could be saved, compiled or cloned in
+ * /home/user.  Copy the CD's home folder into the ramfs and mount that part
+ * over it; changes last until the next restart. */
+static bool tmpfs_home_on;
+bool tmpfs_home_active(void) { return tmpfs_home_on; }
+
+static void tmpfs_join(char *o, const char *dir, const char *name) {  /* lengths checked by the caller */
+    size_t n = strlen(dir), m = strlen(name);
+    memcpy(o, dir, n);
+    o[n] = '/';
+    memcpy(o + n + 1, name, m + 1);
+}
+static void tmpfs_seed_tree(const char *from, const char *to, int depth) {
+    vfs_dirent_t *e = NULL;
+    int n = vfs_readdir_alloc(from, &e, 0);
+    char *a = (char *)kalloc(1024), *b = a ? a + 512 : NULL;
+    for (int i = 0; a && i < n; i++) {
+        if (!strcmp(e[i].name, ".") || !strcmp(e[i].name, "..")) continue;
+        if (strlen(from) + strlen(e[i].name) > 500 || strlen(to) + strlen(e[i].name) > 500) continue;
+        tmpfs_join(a, from, e[i].name);
+        tmpfs_join(b, to, e[i].name);
+        if (e[i].type == VFS_DIRECTORY) {
+            if (depth < 6 && vfs_mkdir(b) == 0) tmpfs_seed_tree(a, b, depth + 1);
+            continue;
+        }
+        void *buf = NULL;
+        int len = vfs_read_file_alloc(a, &buf, 16u << 20);
+        if (len >= 0 && buf) vfs_write_file(b, buf, (uint32_t)len);
+        if (buf) kfree(buf);
+    }
+    if (a) kfree(a);
+    if (e) kfree(e);
+}
+
+static void tmpfs_mount_home(void) {
+    static const char hidden[] = "/tmp/.live-home";
+    if (tmpfs_home_on || !vfs_exists("/home/user") || vfs_mkdir(hidden) != 0) return;
+    tmpfs_seed_tree("/home/user", hidden, 0);
+    tmpfs_root = 0;
+    int h = tmpfs_lookup(hidden + 5, 0, 0, 1);
+    if (h <= 0) return;
+    if (vfs_mount("/home/user", &tmpfs_ops, (void *)(uintptr_t)h) != 0) return;
+    nodes[h].parent = -1;               /* only reachable through its mount */
+    nodes[h].name[0] = '\0';
+    tmpfs_home_on = true;
+    printf("tmpfs: /home/user is writable (ram copy, %lu KB)\n",
+           (unsigned long)(tmpfs_used_bytes >> 10));
+}
+
 int tmpfs_mount_tmp(void) {
     /* Only overlay /tmp when / is the read-only install CD (Case A). On a
      * writable disk root the real /tmp must stay visible: ostest and other
@@ -662,6 +718,7 @@ int tmpfs_mount_tmp(void) {
         printf("tmpfs: mounted writable /tmp (ram, limit %lu MB, %lu MB free)\n",
                (unsigned long)(tmpfs_limit_bytes >> 20),
                (unsigned long)((num_pages_available * (uint64_t)PAGE_SIZE) >> 20));
+    if (r == 0) tmpfs_mount_home();
     else if (r == -EBUSY)
         return 0;
     return r;

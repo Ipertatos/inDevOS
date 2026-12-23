@@ -9,9 +9,14 @@ extern int snprintf(char *str, size_t size, const char *fmt, ...);
 #include "launch.h"
 #include "mem.h"
 #include "ktime.h"
+#include "notepad.h"
+#include "kterm.h"
 
-#define FILES_W 560
-#define FILES_H 420
+#define FILES_W 720
+#define FILES_H 460
+#define FB_SIDE 132             /* places column on the left */
+#define FB_BTNS 174             /* "New folder" + "Paste" right of the path bar */
+#define FB_BAR_W(w) ((w) - FB_BAR_X - 8 - FB_BTNS)
 #define FILES_ROW 22
 #define FILES_TOP 36
 #define FILES_MAX 1024          /* raw entries per folder (incl. . and ..) */
@@ -90,6 +95,26 @@ static void fb_join(const char *name) {
     fb_path[i] = '\0';
 }
 
+/* Places column. */
+typedef struct { const char *label, *path; } fb_place_t;
+static const fb_place_t fb_places[] = {
+    { "Home", "/home/user" }, { "Desktop", "/home/user/Desktop" },
+    { "Documents", "/home/user/Documents" }, { "Pictures", "/home/user/Pictures" },
+    { "Downloads", "/home/user/Downloads" }, { "Programs", "/bin" },
+    { "Linux apps", "/usr/bin" }, { "Temporary", "/tmp" }, { "All files", "/" },
+    { "Boot CD", "/cdrom" },
+};
+#define FB_NPLACES ((int)(sizeof(fb_places) / sizeof(fb_places[0])))
+#define FB_NPLACES_FIXED (FB_NPLACES - 1)
+static int fb_nplaces = FB_NPLACES_FIXED;
+
+/* Copy / cut clipboard: one path. */
+static char fb_clip[512];
+static bool fb_clip_cut, fb_clip_dir;
+static bool fb_ctrl;
+static bool fb_hidden;              /* show dot files */
+static int  fb_move_rc;             /* vfs_rename result of files_move_into */
+
 static uint32_t fb_signature(const vfs_dirent_t *e, int n) {
     uint32_t h = 2166136261u ^ (uint32_t)n;
     for (int i = 0; i < n; i++) {
@@ -97,6 +122,16 @@ static uint32_t fb_signature(const vfs_dirent_t *e, int n) {
         h = (h ^ (uint32_t)e[i].type) * 16777619u;
     }
     return h;
+}
+
+static void fb_status_idle(void) {
+    char m[80];
+    if (fb_count)
+        snprintf(m, sizeof(m), "%d item%s.  Double-click opens, right-click for more", fb_count,
+                 fb_count == 1 ? "" : "s");
+    else
+        kstrncpy(m, "Empty folder.  Right-click to create something", sizeof(m));
+    fb_set_status(m);
 }
 
 static void fb_reload(void) {
@@ -109,6 +144,7 @@ static void fb_reload(void) {
     fb_drop_idx = -1;
     if (!fb_ents) fb_ents = (vfs_dirent_t *)kalloc(sizeof(vfs_dirent_t) * FILES_MAX);
     if (!fb_ents) { fb_set_status("Out of memory"); return; }
+    fb_nplaces = vfs_exists("/cdrom/bin") ? FB_NPLACES : FB_NPLACES_FIXED;
     n = vfs_readdir(fb_path, fb_ents, FILES_MAX);
     if (n >= 0) fb_sig = fb_signature(fb_ents, n);
     if (n < 0) {
@@ -120,6 +156,7 @@ static void fb_reload(void) {
         if (fb_ents[i].name[0] == '.' && fb_ents[i].name[1] == '.' &&
             fb_ents[i].name[2] == '\0')
             continue;
+        if (fb_ents[i].name[0] == '.' && !fb_hidden) continue;
         if (fb_count != i)
             fb_ents[fb_count] = fb_ents[i];
         fb_count++;
@@ -144,7 +181,7 @@ static void fb_reload(void) {
         snprintf(m, sizeof(m), "Showing the first %d entries", fb_count);
         fb_set_status(m);
     } else {
-        fb_set_status(fb_count ? "Click a folder to open it" : "Empty folder");
+        fb_status_idle();
     }
 }
 
@@ -188,7 +225,7 @@ static void fb_redraw(void) {
     r_rrect(&t, 8, 6, 52, 20, 4, 0xFF3DDC97);
     r_text(&t, 22, 8, "Up", 0xFF0B1020);
     {
-        int bw = w - FB_BAR_X - 8;
+        int bw = FB_BAR_W(w);
         int maxch = (bw - 12) / 8;
         if (maxch < 4) maxch = 4;
         r_rrect(&t, FB_BAR_X, 5, bw, 22, 4, fb_edit ? 0xFF0B1020 : 0xFF141A2C);
@@ -215,26 +252,73 @@ static void fb_redraw(void) {
         }
     }
 
+    r_rrect(&t, w - FB_BTNS, 5, 96, 22, 4, 0xFF2A3148);
+    r_text(&t, w - FB_BTNS + 8, 8, "New folder", 0xFFF4F4F5);
+    r_rrect(&t, w - 70, 5, 62, 22, 4, fb_clip[0] ? 0xFF1F8A62 : 0xFF1C2436);
+    r_text(&t, w - 59, 8, "Paste", fb_clip[0] ? 0xFFF4F4F5 : 0xFF5B677A);
+
+    /* Places */
+    r_fill(&t, 0, 32, FB_SIDE, h - 32 - 24, 0xFF161B28);
+    for (int i = 0; i < fb_nplaces; i++) {
+        int y = FILES_TOP + 4 + i * 26;
+        if (y + 24 > h - 24) break;
+        bool on = strcmp(fb_path, fb_places[i].path) == 0;
+        if (on) {
+            r_rrect(&t, 6, y, FB_SIDE - 12, 24, 5, 0xFF1E2740);
+            r_fill(&t, 6, y + 4, 3, 16, 0xFF3DDC97);
+        }
+        r_text(&t, 18, y + 4, fb_places[i].label, on ? 0xFFFFFFFF : 0xFFB8C1CF);
+    }
+
     int vis = fb_rows_visible();
+    int rx0 = FB_SIDE + 8, rw = w - rx0 - 16;
+    int namech = (rw - 32 - 88) / 8;
+    if (namech > 78) namech = 78;
+    if (namech < 8) namech = 8;
     for (int row = 0; row < vis; row++) {
         int idx = fb_scroll + row;
         int y = FILES_TOP + row * FILES_ROW;
         if (idx >= fb_count) break;
+        bool isdir = fb_ents[idx].type == VFS_DIRECTORY;
         if (fb_dragging && idx == fb_drop_idx) {
-            r_fill(&t, 8, y, w - 16, FILES_ROW - 2, 0xFF1F4E5F);
-            r_rrect_outline(&t, 8, y, w - 16, FILES_ROW - 2, 3, 0xFF7DD3FC);
+            r_fill(&t, rx0, y, rw, FILES_ROW - 2, 0xFF1F4E5F);
+            r_rrect_outline(&t, rx0, y, rw, FILES_ROW - 2, 3, 0xFF7DD3FC);
         } else if (idx == fb_sel)
-            r_fill(&t, 8, y, w - 16, FILES_ROW - 2, 0xFF1E2740);
-        const char *mark = (fb_ents[idx].type == VFS_DIRECTORY) ? "[dir]  " : "       ";
+            r_fill(&t, rx0, y, rw, FILES_ROW - 2, 0xFF26345A);
+        /* small icon by kind */
+        if (isdir) {
+            r_fill(&t, rx0 + 6, y + 4, 7, 3, 0xFFFBBF24);
+            r_rrect(&t, rx0 + 6, y + 6, 16, 11, 2, 0xFFFBBF24);
+        } else {
+            static const uint32_t kc[LAUNCH_ICON_COUNT] = {
+                0xFF94A3B8, 0xFFFBBF24, 0xFF60A5FA, 0xFF3DDC97, 0xFFF472B6, 0xFFA78BFA, 0xFFF87171 };
+            int k = launch_icon_for(fb_ents[idx].name, false);
+            r_rrect(&t, rx0 + 8, y + 3, 12, 15, 2, 0xFFE5E9F0);
+            r_fill(&t, rx0 + 10, y + 6, 8, 2, kc[k]);
+            r_fill(&t, rx0 + 10, y + 9, 8, 2, kc[k]);
+            r_fill(&t, rx0 + 10, y + 12, 5, 2, kc[k]);
+        }
         char line[80];
         int n = 0;
-        const char *s = mark;
-        while (*s && n < 70) line[n++] = *s++;
-        s = fb_ents[idx].name;
-        while (*s && n < 70) line[n++] = *s++;
+        const char *s = fb_ents[idx].name;
+        while (s[n] && n < namech) { line[n] = s[n]; n++; }
+        if (s[n] && n > 3) line[n - 1] = line[n - 2] = '.';
         line[n] = '\0';
-        uint32_t col = (fb_ents[idx].type == VFS_DIRECTORY) ? 0xFF7DD3FC : 0xFFE5E9F0;
-        r_text(&t, 16, y + 3, line, col);
+        r_text(&t, rx0 + 32, y + 3, line, isdir ? 0xFF7DD3FC : 0xFFE5E9F0);
+        char sz[24];
+        uint32_t b = fb_ents[idx].size;
+        if (isdir) kstrncpy(sz, "folder", sizeof(sz));
+        else if (b < 1024) snprintf(sz, sizeof(sz), "%u B", b);
+        else if (b < 1024 * 1024) snprintf(sz, sizeof(sz), "%u KB", (b + 1023) / 1024);
+        else snprintf(sz, sizeof(sz), "%u MB", (b + 1048575) / 1048576);
+        r_text(&t, rx0 + rw - 8 - 8 * (int)strlen(sz), y + 3, sz, 0xFF94A3B8);
+    }
+    if (fb_count > vis) {               /* scroll position */
+        int th = vis * FILES_ROW, bh = th * vis / fb_count;
+        if (bh < 16) bh = 16;
+        int by = FILES_TOP + (th - bh) * fb_scroll / (fb_count - vis);
+        r_fill(&t, w - 9, FILES_TOP, 4, th, 0xFF1A2035);
+        r_fill(&t, w - 9, by, 4, bh, 0xFF4A5678);
     }
     r_fill(&t, 0, h - 24, w, 24, 0xFF0E121A);
     r_text(&t, 12, h - 18, fb_status, 0xFF94A3B8);
@@ -266,10 +350,8 @@ void files_open(void) {
     int y = (sh - FILES_H) / 3;
     if (x < 16) x = 16;
     if (y < 40) y = 40;
-    if (fb_path[0] == '\0') {
-        fb_path[0] = '/';
-        fb_path[1] = '\0';
-    }
+    if (fb_path[0] == '\0')
+        kstrncpy(fb_path, vfs_exists("/home/user") ? "/home/user" : "/", sizeof(fb_path));
     fb_win = desktop_create_window(0, x, y, FILES_W, FILES_H, "Files");
     if (!fb_win) return;
     fb_reload();
@@ -321,7 +403,7 @@ static void fb_edit_begin(int rx) {
     fb_edit = true;
     kstrncpy(fb_ebuf, fb_path, sizeof(fb_ebuf));
     int l = (int)strlen(fb_ebuf);
-    int maxch = ((fb_win ? fb_win->content_w : FILES_W) - FB_BAR_X - 8 - 12) / 8;
+    int maxch = (FB_BAR_W(fb_win ? fb_win->content_w : FILES_W) - 12) / 8;
     fb_eoff = l > maxch - 1 ? l - maxch + 1 : 0;
     int c = fb_eoff + (rx - FB_TXT_X + 4) / 8;
     if (c < 0) c = 0;
@@ -332,7 +414,7 @@ static void fb_edit_begin(int rx) {
 
 static void fb_edit_end(void) {
     fb_edit = false;
-    fb_set_status(fb_count ? "Click a folder to open it" : "Empty folder");
+    fb_status_idle();
 }
 
 /* Normalize @in (absolute, or relative to the current folder) into @out:
@@ -415,9 +497,403 @@ static void fb_edit_key(int32_t k) {
     }
 }
 
+static void fb_path_join(char *out, int cap, const char *dir, const char *name);
+static int  fb_ci_eq_n(const char *a, const char *b, int n);
+extern int  fat32_sync(void);
+
+/* ---- background copy / delete ---------------------------------------------
+ * One job at a time, a slice of work per desktop frame (files_tick), so a big
+ * folder never freezes the desktop. */
+enum { FJ_NONE = 0, FJ_COPY, FJ_DELETE };
+#define FJ_DEPTH  24
+#define FJ_CHUNK  (64u * 1024u)
+#define FJ_SLICE_MS 10
+static int  fj_kind;
+static bool fj_cancel;
+static char fj_src[512], fj_dst[512];       /* current folder on each side */
+static int  fj_pos[FJ_DEPTH], fj_level;
+static vfs_dirent_t *fj_ents;               /* listing of fj_src */
+static int  fj_nents;
+static int  fj_in = -1, fj_out = -1;
+static char fj_file[512];                   /* file being written */
+static uint8_t *fj_buf;
+static int  fj_items;
+static uint64_t fj_bytes;
+static char fj_name[VFS_MAX_NAME];
+
+static bool fj_list(void) {
+    if (fj_ents) { kfree(fj_ents); fj_ents = NULL; }
+    fj_nents = vfs_readdir_alloc(fj_src, &fj_ents, 0);
+    return fj_nents >= 0;
+}
+
+static void fj_up(char *p) {
+    int l = (int)strlen(p);
+    while (l > 1 && p[l - 1] != '/') l--;
+    p[l > 1 ? l - 1 : 1] = '\0';
+}
+
+static bool fj_push(char *p, const char *name) {
+    int l = (int)strlen(p), nl = (int)strlen(name);
+    if (l + nl + 2 > 510) return false;
+    if (!(l == 1 && p[0] == '/')) p[l++] = '/';
+    memcpy(p + l, name, (size_t)nl + 1);
+    return true;
+}
+
+static bool fb_move_dir;
+static bool fj_move;                        /* copy half of a cross-disk move */
+static char fj_move_src[512];
+static void fj_end(const char *err) {
+    char m[96], nm[40];
+    bool move = fj_move && fj_kind == FJ_COPY && !err;
+    fj_move = false;
+    if (fj_in >= 0)  vfs_close(fj_in);
+    if (fj_out >= 0) { vfs_close(fj_out); if (err) vfs_unlink(fj_file); }  /* no half files */
+    fj_in = fj_out = -1;
+    if (fj_ents) { kfree(fj_ents); fj_ents = NULL; }
+    if (fj_buf)  { kfree(fj_buf); fj_buf = NULL; }
+    kstrncpy(nm, fj_name, sizeof(nm));
+    if (err)
+        snprintf(m, sizeof(m), "%s %s: %s", fj_kind != FJ_COPY ? "Delete" : fj_move ? "Move" : "Copy", nm, err);
+    else
+        snprintf(m, sizeof(m), "%s %s", fj_kind != FJ_COPY ? "Deleted" : fj_move ? "Moved" : "Copied", nm);
+    serial_printf("[files] job done: %s (%d items)\n", m, fj_items);
+    fj_kind = FJ_NONE;
+    fat32_sync();
+    vfs_sync_all();
+    desktop_toast(m);
+    desktop_icons_changed();
+    if (files_is_open()) { fb_last_check = 0; fb_set_status(m); fb_request(); }
+    if (move) {                             /* copied: now remove the original */
+        if (fb_move_dir) files_delete_tree(fj_move_src);
+        else if (vfs_unlink(fj_move_src) != 0) desktop_toast("Copied, but the original could not be removed");
+    }
+}
+
+static const char *fj_open_file(const char *src, const char *dst) {
+    fj_in = vfs_open(src, VFS_O_READ);
+    if (fj_in < 0) return "cannot read a file";
+    fj_out = vfs_open(dst, VFS_O_WRITE | VFS_O_CREATE | VFS_O_TRUNC);
+    if (fj_out < 0) return "cannot create a file";
+    kstrncpy(fj_file, dst, sizeof(fj_file));
+    return NULL;
+}
+
+/* One step.  NULL = go on, "" = finished, else an error text. */
+static const char *fj_step(void) {
+    if (fj_in >= 0) {                           /* copying file data */
+        int n = vfs_read(fj_in, fj_buf, FJ_CHUNK);
+        if (n < 0) return "read error";
+        for (int o = 0; o < n; ) {
+            int k = vfs_write(fj_out, fj_buf + o, (uint32_t)(n - o));
+            if (k <= 0) return "disk full or write error";
+            o += k;
+        }
+        fj_bytes += (uint64_t)n;
+        if (n > 0) return NULL;
+        vfs_close(fj_in); fj_in = -1;
+        int rc = vfs_close(fj_out); fj_out = -1;
+        if (rc < 0) { vfs_unlink(fj_file); return "write error"; }
+        fj_items++;
+        return fj_level < 0 ? "" : NULL;
+    }
+    int i = fj_pos[fj_level];
+    while (i < fj_nents && (strcmp(fj_ents[i].name, ".") == 0 || strcmp(fj_ents[i].name, "..") == 0)) i++;
+    if (i >= fj_nents) {                        /* folder finished */
+        if (fj_kind == FJ_DELETE && vfs_rmdir(fj_src) != 0) return "a folder could not be removed";
+        fj_items++;
+        if (fj_level == 0) return "";
+        fj_level--;
+        fj_up(fj_src);
+        if (fj_kind == FJ_COPY) fj_up(fj_dst);
+        if (!fj_list()) return "cannot list a folder";
+        /* deleting shrinks the listing: always restart at the front */
+        if (fj_kind == FJ_DELETE) fj_pos[fj_level] = 0;
+        return NULL;
+    }
+    fj_pos[fj_level] = i + 1;
+    const vfs_dirent_t *e = &fj_ents[i];
+    if (e->type == VFS_DIRECTORY && !(fj_kind == FJ_DELETE && e->lnk)) {
+        if (fj_level + 1 >= FJ_DEPTH) return "folders are nested too deep";
+        char nm[VFS_MAX_NAME];
+        kstrncpy(nm, e->name, sizeof(nm));
+        if (!fj_push(fj_src, nm)) return "path too long";
+        if (fj_kind == FJ_COPY) {
+            if (!fj_push(fj_dst, nm)) return "path too long";
+            if (vfs_mkdir(fj_dst) != 0) return "cannot create a folder";
+        }
+        fj_pos[++fj_level] = 0;
+        return fj_list() ? NULL : "cannot list a folder";
+    }
+    static char a[768], b[768];
+    fb_path_join(a, sizeof(a), fj_src, e->name);
+    if (fj_kind == FJ_DELETE) {
+        if (vfs_unlink(a) != 0) return "a file could not be removed";
+        fj_items++;
+        return NULL;
+    }
+    fb_path_join(b, sizeof(b), fj_dst, e->name);
+    if (strlen(b) >= sizeof(fj_file)) return "path too long";
+    return fj_open_file(a, b);
+}
+
+static bool fj_begin(int kind, const char *src) {
+    if (fj_kind) { desktop_toast("Another copy or delete is still running"); return false; }
+    fj_kind = kind;
+    fj_cancel = false;
+    fj_items = 0;
+    fj_bytes = 0;
+    fj_level = 0;
+    fj_pos[0] = 0;
+    kstrncpy(fj_src, src, sizeof(fj_src));
+    const char *nm = src;
+    for (const char *q = src; *q; q++) if (*q == '/' && q[1]) nm = q + 1;
+    kstrncpy(fj_name, nm, sizeof(fj_name));
+    serial_printf("[files] job %s %s\n", kind == FJ_COPY ? "copy" : "delete", src);
+    return true;
+}
+
+bool files_delete_tree(const char *path) {
+    if (!path || path[0] != '/' || !path[1]) return true;       /* never / itself */
+    if (!fj_begin(FJ_DELETE, path)) return true;
+    if (!fj_list()) fj_end("cannot list the folder");
+    return true;
+}
+
+/* "name.ext" -> "name copy.ext", "name copy 2.ext", ... free in @dir. */
+static bool fb_free_name(const char *dir, const char *name, char *out, int cap) {
+    fb_path_join(out, cap, dir, name);
+    if (!vfs_exists(out)) return true;
+    char stem[VFS_MAX_NAME], nn[VFS_MAX_NAME + 24];
+    kstrncpy(stem, name, sizeof(stem));
+    int dot = -1;
+    for (int i = 1; stem[i]; i++) if (stem[i] == '.') dot = i;
+    const char *ext = "";
+    if (dot > 0) { ext = name + dot; stem[dot] = '\0'; }
+    for (int k = 1; k < 100; k++) {
+        if (k == 1) snprintf(nn, sizeof(nn), "%s copy%s", stem, ext);
+        else        snprintf(nn, sizeof(nn), "%s copy %d%s", stem, k, ext);
+        fb_path_join(out, cap, dir, nn);
+        if (!vfs_exists(out)) return true;
+    }
+    return false;
+}
+
+static bool fb_sel_path(char *out, int cap) {
+    if (fb_sel < 0 || fb_sel >= fb_count) return false;
+    fb_path_join(out, cap, fb_path, fb_ents[fb_sel].name);
+    return true;
+}
+
+static void fb_clip_set(bool cut) {
+    char p[600], m[80];
+    if (!fb_sel_path(p, sizeof(p)) || strlen(p) >= sizeof(fb_clip)) return;
+    kstrncpy(fb_clip, p, sizeof(fb_clip));
+    fb_clip_cut = cut;
+    fb_clip_dir = fb_ents[fb_sel].type == VFS_DIRECTORY;
+    char nm[40];
+    kstrncpy(nm, fb_ents[fb_sel].name, sizeof(nm));
+    snprintf(m, sizeof(m), "%s: %s.  Paste it in any folder", cut ? "Cut" : "Copied", nm);
+    fb_set_status(m);
+}
+
+static void fb_paste(void) {
+    char m[200], dst[768];
+    if (!fb_clip[0]) { fb_set_status("Nothing to paste: copy a file first"); return; }
+    if (!vfs_exists(fb_clip)) {
+        fb_clip[0] = '\0';
+        fb_set_status("The copied item no longer exists");
+        return;
+    }
+    bool xmove = false;                     /* other disk: copy, then delete */
+    int mrc = 0;
+    if (fb_clip_cut) {
+        fb_move_rc = 0;
+        mrc = files_move_into(fb_clip, fb_path, m, sizeof(m));
+        xmove = mrc != 0 && fb_move_rc == -18;                  /* EXDEV */
+    }
+    if (fb_clip_cut && !xmove) {
+        int rc = mrc;
+        desktop_toast(m);
+        if (rc == 0) { fb_clip[0] = '\0'; fb_reload(); desktop_icons_changed(); }
+        fb_set_status(m);
+        return;
+    }
+    int sl = (int)strlen(fb_clip);
+    if (fb_clip_dir && fb_ci_eq_n(fb_path, fb_clip, sl) &&
+        (fb_path[sl] == '\0' || fb_path[sl] == '/')) {
+        fb_set_status("Can't copy a folder into itself");
+        return;
+    }
+    const char *nm = fb_clip;
+    for (const char *q = fb_clip; *q; q++) if (*q == '/' && q[1]) nm = q + 1;
+    if (!fb_free_name(fb_path, nm, dst, sizeof(dst)) || strlen(dst) >= sizeof(fj_dst)) {
+        fb_set_status("No free name for the copy");
+        return;
+    }
+    if (!fj_begin(FJ_COPY, fb_clip)) return;
+    kstrncpy(fj_dst, dst, sizeof(fj_dst));
+    fj_buf = (uint8_t *)kalloc(FJ_CHUNK);
+    const char *err = fj_buf ? NULL : "out of memory";
+    if (!err && fb_clip_dir) {
+        if (vfs_mkdir(fj_dst) != 0) err = "cannot create the folder here";
+        else if (!fj_list()) err = "cannot list the folder";
+    } else if (!err) {
+        fj_level = -1;                  /* single file */
+        err = fj_open_file(fb_clip, dst);
+    }
+    if (xmove && !err) {
+        fj_move = true;
+        fb_move_dir = fb_clip_dir;
+        kstrncpy(fj_move_src, fb_clip, sizeof(fj_move_src));
+        fb_clip[0] = '\0';
+    }
+    if (err) fj_end(err);
+}
+
+static bool fj_tick(void) {
+    if (!fj_kind) return false;
+    uint64_t t0 = ktime_now_ms();
+    const char *r = NULL;
+    do {
+        r = fj_cancel ? "cancelled" : fj_step();
+    } while (!r && ktime_now_ms() - t0 < FJ_SLICE_MS);
+    if (r) { fj_end(r[0] ? r : NULL); return true; }
+    static uint64_t shown;
+    if (t0 - shown > 200 && files_is_open()) {
+        char m[80], nm[28];
+        shown = t0;
+        kstrncpy(nm, fj_name, sizeof(nm));
+        if (fj_kind == FJ_COPY)
+            snprintf(m, sizeof(m), "Copying %s: %d items, %u KB (Esc stops)", nm, fj_items,
+                     (unsigned)(fj_bytes / 1024));
+        else
+            snprintf(m, sizeof(m), "Deleting %s: %d items (Esc stops)", nm, fj_items);
+        fb_set_status(m);
+        fb_request();
+    }
+    return true;
+}
+
+static void fb_ask_delete(void) {
+    char p[600];
+    if (fb_sel_path(p, sizeof(p)) && strlen(p) < 320)
+        desktop_ask_delete(p, fb_ents[fb_sel].type == VFS_DIRECTORY);
+}
+
+/* The desktop's rename dialog finished: keep that entry selected, so a
+ * following Delete or Copy acts on the file the user just named. */
+void files_note_renamed(const char *from, const char *to) {
+    char a[768];
+    if (!files_is_open() || fb_sel < 0 || fb_sel >= fb_count) return;
+    fb_path_join(a, sizeof(a), fb_path, fb_ents[fb_sel].name);
+    if (strcmp(a, from) != 0) return;
+    const char *nm = to;
+    for (const char *q = to; *q; q++) if (*q == '/') nm = q + 1;
+    fb_reload();
+    for (int i = 0; i < fb_count; i++)
+        if (!strcmp(fb_ents[i].name, nm)) fb_sel = i;
+    fb_reveal_sel();
+    fb_request();
+}
+
+void files_rename_selected(void) {
+    char p[600];
+    if (files_is_open() && !fb_edit && fb_sel_path(p, sizeof(p)) && strlen(p) < 320)
+        desktop_ask_rename(p, fb_ents[fb_sel].type == VFS_DIRECTORY);
+}
+
+static void fb_new(bool folder) {
+    char p[768], m[96];
+    if (!fb_free_name(fb_path, folder ? "New folder" : "new.txt", p, sizeof(p))) return;
+    int rc = folder ? vfs_mkdir(p) : vfs_create(p);
+    if (rc == 0) fat32_sync();
+    serial_printf("[files] new %s %s rc=%d\n", folder ? "folder" : "file", p, rc);
+    const char *nm = p;
+    for (const char *q = p; *q; q++) if (*q == '/' && q[1]) nm = q + 1;
+    fb_reload();
+    for (int i = 0; i < fb_count; i++) if (strcmp(fb_ents[i].name, nm) == 0) fb_sel = i;
+    fb_reveal_sel();
+    snprintf(m, sizeof(m), rc == 0 ? "Created %s.  F2 renames it" : "Could not create %s here", nm);
+    fb_set_status(m);
+    desktop_icons_changed();
+    fb_request();
+}
+
+static const char *const fb_menu_item[] = {
+    "Open", "Open in text editor", "Copy", "Cut", "Rename", "Delete" };
+static const char *const fb_menu_blank[] = {
+    "New folder", "New text file", "Paste", "Open terminal here", "Show/hide dot files" };
+
+static void fb_menu_item_cb(int i) {
+    char p[600];
+    if (!files_is_open() || !fb_sel_path(p, sizeof(p))) return;
+    switch (i) {
+    case 0: fb_enter_sel(); break;
+    case 1:
+        if (fb_ents[fb_sel].type == VFS_DIRECTORY) fb_set_status("That is a folder");
+        else notepad_open_path(p);
+        break;
+    case 2: fb_clip_set(false); break;
+    case 3: fb_clip_set(true); break;
+    case 4: files_rename_selected(); break;
+    case 5: fb_ask_delete(); break;
+    }
+    fb_request();
+}
+
+static void fb_menu_blank_cb(int i) {
+    if (!files_is_open()) return;
+    switch (i) {
+    case 0: fb_new(true); break;
+    case 1: fb_new(false); break;
+    case 2: fb_paste(); break;
+    case 3: kterm_open_in(fb_path); break;
+    case 4: fb_hidden = !fb_hidden; fb_reload(); break;
+    }
+    fb_request();
+}
+
+void files_request_redraw(const desktop_window_t *win) {
+    if (files_is_window(win)) { fb_reveal_sel(); fb_request(); }
+}
+
 void files_on_key(int32_t keycode, bool pressed) {
     if (keycode == SDLK_LSHIFT || keycode == SDLK_RSHIFT) { fb_shift = pressed; return; }
+    if (keycode == SDLK_LCTRL || keycode == SDLK_RCTRL) { fb_ctrl = pressed; return; }
     if (!files_is_open() || !pressed) return;
+    if (!fb_edit && fb_ctrl) {
+        if (keycode == 'c') fb_clip_set(false);
+        else if (keycode == 'x') fb_clip_set(true);
+        else if (keycode == 'v') fb_paste();
+        fb_request();
+        return;
+    }
+    if (!fb_edit && keycode == 127) { fb_ask_delete(); return; }
+    if (!fb_edit && keycode == SDLK_ESCAPE && fj_kind) { fj_cancel = true; return; }
+    if (!fb_edit && keycode > ' ' && keycode <= 'z') {      /* type a name to jump to it */
+        static char ty[24];
+        static int tn;
+        static uint64_t tt;
+        uint64_t now = ktime_now_ms();
+        if (now - tt > 1000 || tn >= (int)sizeof(ty) - 1) tn = 0;
+        tt = now;
+        ty[tn++] = (char)keycode;
+        bool same = true;                       /* "aaa": step through the a's */
+        for (int i = 1; i < tn; i++) if (ty[i] != ty[0]) same = false;
+        int len = same ? 1 : tn;
+        for (int k = same ? 1 : 0; k <= fb_count && fb_count; k++) {
+            int i = ((fb_sel < 0 ? 0 : fb_sel) + k) % fb_count, j = 0;
+            for (; j < len; j++) {
+                char c = fb_ents[i].name[j];
+                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                if (c != ty[j]) break;
+            }
+            if (j == len) { fb_sel = i; fb_reveal_sel(); fb_request(); break; }
+        }
+        return;
+    }
     if (fb_edit) { fb_edit_key(keycode); fb_request(); return; }
     if (keycode == SDLK_UP) {
         if (fb_sel > 0) fb_sel--;
@@ -436,7 +912,7 @@ void files_on_key(int32_t keycode, bool pressed) {
         fb_request();
         return;
     }
-    if (keycode == SDLK_BACKSPACE || keycode == SDLK_ESCAPE) {
+    if (keycode == SDLK_BACKSPACE) {
         fb_parent();
         fb_reload();
         fb_request();
@@ -492,13 +968,12 @@ int files_move_into(const char *src, const char *dstdir, char *msg, int cap) {
         snprintf(msg, (size_t)cap, "Move failed: \"%s\" already exists there", name);
         return -1;
     }
-    int rc = vfs_rename(src, dst);
+    int rc = fb_move_rc = vfs_rename(src, dst);
     serial_printf("[files] move %s -> %s rc=%d\n", src, dst, rc);
     if (rc != 0) {
         snprintf(msg, (size_t)cap, "Move failed (%d): %s", rc, name);
         return -1;
     }
-    extern int fat32_sync(void);
     fat32_sync();
     const char *dn = dstdir;
     for (const char *q = dstdir; *q; q++) if (*q == '/' && q[1]) dn = q + 1;
@@ -559,6 +1034,23 @@ void files_on_pointer(const desktop_ptr_event_t *ev) {
         }
         return;
     }
+    if (ev->button == 2 && ev->type == DESKTOP_PTR_DOWN) {
+        if (fb_edit) fb_edit_end();
+        fb_press_idx = -1; fb_dragging = false;
+        if (ry < 32 || rx < FB_SIDE) { fb_request(); return; }
+        int ox, oy, idx = fb_row_at(ry);
+        desktop_client_origin(fb_win, &ox, &oy);
+        if (idx >= 0) {
+            fb_sel = idx;
+            desktop_context_menu(ox + rx, oy + ry, fb_menu_item,
+                                 (int)(sizeof(fb_menu_item) / sizeof(fb_menu_item[0])), fb_menu_item_cb);
+        } else {
+            desktop_context_menu(ox + rx, oy + ry, fb_menu_blank,
+                                 (int)(sizeof(fb_menu_blank) / sizeof(fb_menu_blank[0])), fb_menu_blank_cb);
+        }
+        fb_request();
+        return;
+    }
     if (ev->button != 1) return;
     if (ev->type == DESKTOP_PTR_DOWN) {
         fb_press_idx = -1; fb_dragging = false; fb_drop_idx = -1;
@@ -567,6 +1059,25 @@ void files_on_pointer(const desktop_ptr_event_t *ev) {
             if (fb_edit) fb_edit_end();
             fb_parent();
             fb_reload();
+            fb_request();
+            return;
+        }
+        if (ry >= 4 && ry < 30 && rx >= fb_win->content_w - FB_BTNS) {
+            if (fb_edit) fb_edit_end();
+            if (rx < fb_win->content_w - 76) fb_new(true);
+            else fb_paste();
+            fb_request();
+            return;
+        }
+        if (rx < FB_SIDE && ry >= FILES_TOP) {
+            int i = (ry - FILES_TOP - 4) / 26;
+            if (fb_edit) fb_edit_end();
+            if (ry >= FILES_TOP + 4 && i < fb_nplaces) {
+                kstrncpy(fb_path, fb_places[i].path, sizeof(fb_path));
+                if (i < 5) vfs_mkdir_p(fb_path);        /* standard home folders */
+                serial_printf("[files] place %s\n", fb_path);
+                fb_reload();
+            }
             fb_request();
             return;
         }
@@ -600,7 +1111,7 @@ void files_on_pointer(const desktop_ptr_event_t *ev) {
             else serial_printf("[files] drag cancelled\n");
         } else if (fb_row_at(ry) == from) {
             fb_sel = from;
-            fb_enter_sel();             /* single click opens, as before */
+            if (ev->clicks >= 2) fb_enter_sel();
         }
         fb_request();
     }
@@ -648,6 +1159,7 @@ static void fb_autorefresh(void) {
 }
 
 bool files_tick(void) {
+    fj_tick();
     if (files_is_open()) fb_autorefresh();
     if (!files_is_open() || !fb_need) return false;
     klock(&fb_win->content_lock);

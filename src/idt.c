@@ -108,6 +108,8 @@ static void exc_report(registers_t *r, const char *what) {
     snprintf(b + o, sizeof(b) - o, "\n[PANIC] boot log flushed; CPU halted\n");
     bootlog_panic_puts(b);
     bootlog_flush_emergency();
+    extern void panic_screen_show(registers_t *r, const char *what, uint64_t cr2);
+    panic_screen_show(r, what, cr2);
 }
 
 __attribute__((aligned(0x10))) static idt_entry_t idt_entries[256];
@@ -298,6 +300,8 @@ static void tty_timer_hook(registers_t *r) {
     {   /* alarm()/setitimer expiry -> SIGALRM pending + wake (BSP only) */
         extern void process_alarm_tick(void);
         process_alarm_tick();
+        extern void kmain_wd_tick(registers_t *r);
+        kmain_wd_tick(r);
     }
     if ((r->cs & 3) != 3) return;
     thread_t *cth = scheduler_get_current_thread();

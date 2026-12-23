@@ -42,14 +42,6 @@ build_one() {
     local out="$OUT/$name.exe"
     local flags=("${BASE_FLAGS[@]}")
 
-    # Per-app extras (kept from build_userapp.sh).
-    case "$name" in
-        herb_engine_indevos)
-            flags+=(-O3 -mstackrealign -fno-builtin-qsort -fno-builtin-sin
-                    -fno-builtin-cos -fno-builtin-sqrt -fno-builtin-floor -lgcc)
-            ;;
-    esac
-
     # Apps providing their own _start (raw CRT) must not also link crt0.
     local extra=("$APPIO")
     if ! grep -qE 'void[[:space:]]+_start[[:space:]]*\(' "$src"; then

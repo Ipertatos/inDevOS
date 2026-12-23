@@ -1,6 +1,6 @@
 # Keyboard & mouse paths in inDevOS (kernel → user apps)
 
-This documents how input reaches **user-mode ELF apps** (e.g. `herb.exe`) vs the shell/desktop.
+This documents how input reaches **user-mode ELF apps** vs the shell/desktop.
 
 ## User apps: SDL syscalls (recommended)
 
@@ -8,7 +8,7 @@ This documents how input reaches **user-mode ELF apps** (e.g. `herb.exe`) vs the
 |-------|-----------|----------------|
 | Init | User | `SDL_Init(SDL_INIT_VIDEO \| SDL_INIT_EVENTS \| …)` → `SYS_SDL_INIT` → `SDL_Init()` → `SDL_EventsInit()` installs the **event queue** (`events_initialized`). |
 | Poll | User | `SDL_PollEvent(&e)` → `SYS_SDL_POLL_EVENT` → kernel `sys_sdl_poll_event()` → `SDL_PollEvent()` → `SDL_PumpEvents()` + dequeue. |
-| **Direct (recommended for games)** | User | `SYS_SDL_GET_KEYBOARD_STATE` (45) copies `sdl_keyboard_state[]` (1024 bytes, indexed by `SDL_Keycode`). `SYS_SDL_GET_MOUSE_REL_ACCUM` (46) returns accumulated PS/2 dx/dy since last call. `SYS_SDL_GET_MOUSE_BUTTONS` (47) returns `mouse_get_buttons()`. **Herb** uses these so input does not depend on the SDL event queue or `copy_to_user(sizeof(SDL_Event))`. |
+| **Direct (recommended for games)** | User | `SYS_SDL_GET_KEYBOARD_STATE` (45) copies `sdl_keyboard_state[]` (1024 bytes, indexed by `SDL_Keycode`). `SYS_SDL_GET_MOUSE_REL_ACCUM` (46) returns accumulated PS/2 dx/dy since last call. `SYS_SDL_GET_MOUSE_BUTTONS` (47) returns `mouse_get_buttons()`. Games should use these so input does not depend on the SDL event queue or `copy_to_user(sizeof(SDL_Event))`. |
 | Copy | Kernel → user | One `SDL_Event` is **`copy_to_user`** into the app buffer. Size must match **`include/sdl_event_types.h`** (`sizeof(SDL_Event)` is **28** bytes with current GCC). |
 
 **Keyboard (hardware → SDL queue)**  
@@ -51,10 +51,10 @@ The event queue uses a **spinlock** (`event_queue_lock`). Spinlocks here **do no
 
 ## Shared ABI: `include/sdl_event_types.h`
 
-Kernel `include/SDL.h` includes **`sdl_event_types.h`**. User apps that receive events via **`SYS_SDL_POLL_EVENT`** should include the **same header** (as `herb_engine_indevos.c` does) so **`SDL_Event`** layout matches **`copy_to_user`**.
+Kernel `include/SDL.h` includes **`sdl_event_types.h`**. User apps that receive events via **`SYS_SDL_POLL_EVENT`** should include the **same header** so **`SDL_Event`** layout matches **`copy_to_user`**.
 
 ## Quick rebuild checklist
 
 1. **`make`** (full kernel) after changing `SDL.h` / `sdl_event_types.h` / `syscall.c` / `keyboard.c` / `sdl_events.c`.  
-2. **`./build_userapp.sh herb_engine_indevos.c herb.exe`** for the user ELF.  
+2. **`./build_userapp.sh app.c app.exe`** for the user ELF.  
 3. If **`make`** does not rebuild `obj/sdl_events.o` after header-only edits, run **`touch src/sdl_events.c`** or **`rm obj/sdl_events.o && make`**.

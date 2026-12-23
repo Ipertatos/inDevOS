@@ -306,8 +306,22 @@ static bool kt_shell_start(void) {
     return false;
 }
 
+/* Keys typed while a program ran in cooked mode sit in the local edit line.
+ * When the shell switches back to raw mode, hand them over like a tty does;
+ * otherwise the first letters of a command typed ahead were lost. */
+static void kt_shell_send(const char *s, int n);
+static void kt_flush_typeahead(void) {
+    if (!kt_raw() || kt_inlen <= 0) return;
+    int n = kt_inlen;
+    kt_inlen = 0;
+    kt_shell_send(kt_in, n);
+    kt_in[0] = '\0';
+    kt_request();
+}
+
 /* Drain the current instance's shell output. */
 static bool kt_pump_one(void) {
+    kt_flush_typeahead();
     kt_tx_flush();
     if (!kt_sh_out) return false;
     bool got = false;
@@ -1108,6 +1122,7 @@ static void kt_on_key(int32_t keycode, bool pressed) {
     }
     if (kt_shell_mode()) kt_view = 0;
     if (kt_raw()) {
+        kt_flush_typeahead();
         /* non-canonical: send keys, the app echoes (PgUp/PgDn stay local
          * scrollback until the VT100 renderer job) */
         char kb[8];

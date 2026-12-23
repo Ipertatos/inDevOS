@@ -91,7 +91,7 @@ static volatile bool echo_pending = false;
 
 // Deferred SDL key event queue (ISR enqueues, main loop drains)
 typedef struct { uint8_t scancode; bool is_down; } sdl_key_evt_t;
-#define SDL_KEY_QUEUE_SIZE 64
+#define SDL_KEY_QUEUE_SIZE 512    /* typing ahead while the main loop is busy */
 static sdl_key_evt_t sdl_key_queue[SDL_KEY_QUEUE_SIZE];
 static volatile uint32_t sdl_key_head = 0;
 static volatile uint32_t sdl_key_tail = 0;

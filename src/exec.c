@@ -92,7 +92,7 @@ static const char *const *exec_spawn_envp;
  * NULL = no caller environment (built-in defaults). */
 static const char *const *exec_user_envp;
 static const char *const exec_default_envp[] = {
-    "PATH=/bin:/",
+    "PATH=/bin:/usr/bin:/",     /* BusyBox and native tools win over /usr/bin */
     "HOME=/",
     "TERM=linux",
     "SHELL=/bin/sh.exe",

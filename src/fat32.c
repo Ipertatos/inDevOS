@@ -1054,6 +1054,25 @@ int fat32_mount(uint8_t storage_device_id) {
             }
         }
     }
+    {
+        uint8_t f0[512];
+        uint8_t bsflag = boot_sector_buffer[0x41];
+        if (storage_read_sectors(storage_device_id, fat32_filesystem.fat_start_sector, 1, f0) == 0) {
+            uint32_t fat1 = (uint32_t)f0[4] | ((uint32_t)f0[5] << 8) |
+                            ((uint32_t)f0[6] << 16) | ((uint32_t)f0[7] << 24);
+            bool unclean = !(fat1 & 0x08000000u) || (bsflag & 1);
+            bool harderr = !(fat1 & 0x04000000u);
+            if (unclean || harderr) {
+                printf("[fsck] FAT32 volume (device %u) was %s%s - free-space hint ignored; "
+                       "check it on another computer (chkdsk /f or fsck.fat -a)\n",
+                       storage_device_id, unclean ? "not cleanly unmounted" : "",
+                       harderr ? (unclean ? " and reports disk errors" : "reporting disk errors") : "");
+                fat_alloc_cursor = 2;
+            } else {
+                serial_printf("[fsck] FAT32 volume (device %u) clean\n", storage_device_id);
+            }
+        }
+    }
     fat_cache_live = true;
     printf("fat32: FAT is %u sectors (%u KiB), cached in %u-sector windows (not loaded)\n",
            boot->fat_size_32,

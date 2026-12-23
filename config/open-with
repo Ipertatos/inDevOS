@@ -17,6 +17,10 @@ ext log -> notepad
 ext ini -> notepad
 ext lua -> lua
 ext wad -> doom
-ext png -> toast Image viewer is not available yet
-ext bmp -> toast Image viewer is not available yet
-ext jpg -> toast Image viewer is not available yet
+ext png -> /bin/imgview.exe %f
+ext bmp -> /bin/imgview.exe %f
+ext jpg -> /bin/imgview.exe %f
+ext jpeg -> /bin/imgview.exe %f
+ext gif -> /bin/imgview.exe %f
+ext html -> /bin/netsurf file://%f
+ext htm -> /bin/netsurf file://%f

@@ -228,7 +228,51 @@ void bootlog_flush_emergency(void) {
     busy = 0;
 }
 
+/* ---- kmain main-loop stall watchdog ----
+ * kmain calls bootlog_tick() once per main-loop pass; the BSP timer tick
+ * (kmain_wd_tick, IRQ context) reports when no pass happened for
+ * KMAIN_WD_MS, then every 5 s while it lasts, and once when it recovers.
+ * Output goes through bootlog_panic_puts (COM1 + RAM log ring, no locks). */
+#include "smp.h"
+#include "thread.h"
+#include "registers.h"
+#include "kernel_symtab.h"
+#define KMAIN_WD_MS 3000
+volatile uint64_t kmain_hb_ms;
+static volatile uint64_t kmain_wd_since, kmain_wd_last;
+static volatile int kmain_wd_on;
+extern int snprintf(char *buf, size_t n, const char *fmt, ...);
+extern thread_t *scheduler_get_current_thread(void);
+void kmain_wd_tick(registers_t *r) {
+    if (smp_cpu_index_fast() != 0) return;
+    uint64_t hb = kmain_hb_ms;
+    if (!hb) return;                                /* main loop not reached yet */
+    uint64_t now = hpet_get_ticks();
+    char b[256];
+    if (now - hb < KMAIN_WD_MS) {
+        if (kmain_wd_on) {
+            kmain_wd_on = 0;
+            snprintf(b, sizeof(b), "[kmain-wd] main loop resumed after %llu ms stall\n",
+                     (unsigned long long)(now - kmain_wd_since));
+            bootlog_panic_puts(b);
+        }
+        return;
+    }
+    if (kmain_wd_on && now - kmain_wd_last < 5000) return;
+    if (!kmain_wd_on) { kmain_wd_on = 1; kmain_wd_since = hb; }
+    kmain_wd_last = now;
+    thread_t *t = scheduler_get_current_thread();
+    int user = r && (r->cs & 3) == 3;
+    snprintf(b, sizeof(b), "[kmain-wd] main loop stalled %llu ms; cpu0 runs '%s'%s %s RIP=0x%llx %s\n",
+             (unsigned long long)(now - hb), t ? t->name : "?",
+             (t && t == smp_get_bsp_boot_thread()) ? " (kmain)" : "",
+             user ? "user" : "kernel", r ? (unsigned long long)r->rip : 0ULL,
+             (r && !user) ? lookup_symbol(r->rip) : "");
+    bootlog_panic_puts(b);
+}
+
 void bootlog_tick(void) {
+    kmain_hb_ms = hpet_get_ticks();
     bl_q_drain();
     if (!bl_on || bl_dirty == 0xFFFFFFFFu) return;
     uint64_t now = hpet_get_ticks();

@@ -84,7 +84,7 @@ inDevOS/                          # new or reorganized tree
 ├── userspace/
 │   ├── libc/
 │   ├── apps/                     # today: apps/, src/usoft/
-│   └── ports/                    # doom/, herb/, demos
+│   └── ports/                    # doom/, demos
 ├── host-runner/                  # src/sdl_*.c — separate link target
 └── build/                        # iso/, artefacts (gitignored)
 ```
@@ -267,7 +267,7 @@ Move `string.c`, `utils.c` (portable subset) → `libk/`.
 |------|-----|
 | `apps/*.c` | `userspace/apps/` |
 | `src/usoft/*` | `userspace/apps/` or `userspace/lib/` — **not** in kernel `find` |
-| `doom/`, `herb_*`, `breakout.c`, etc. | `userspace/ports/`, `userspace/demos/` |
+| `doom/`, `breakout.c`, etc. | `userspace/ports/`, `userspace/demos/` |
 | `src/sdl_*.c` | `host-runner/` |
 
 ### Step 7 — Build artefacts
@@ -341,7 +341,7 @@ Legend: **P** portable, **A** x86-64 arch, **D** driver, **S** split, **H** host
 | `include/*.h` | `include/uapi/` vs `include/kernel/` |
 | `kernel_api.h` (root) | **Remove** — use `include/uapi/kernel_api.h` only |
 | `apps/*.c` | `userspace/apps/` |
-| `doom/`, demos, herb | `userspace/ports/`, `userspace/demos/` |
+| `doom/`, demos | `userspace/ports/`, `userspace/demos/` |
 | `flanterm/` | `third_party/flanterm/` or drop |
 | `third_party/lua-*` | `third_party/lua/` (single version) |
 | `iso/`, `iso_full/` | `build/iso-*/` |

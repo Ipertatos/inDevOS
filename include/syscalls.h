@@ -199,7 +199,7 @@ static inline void* sbrk(intptr_t increment) {
     return old_break;
 }
 
-/* Apps with a custom allocator (e.g. herb engine) define INDEVOS_NO_BUILTIN_MALLOC
+/* Apps with a custom allocator define INDEVOS_NO_BUILTIN_MALLOC
  * and provide malloc/free themselves before including this header. */
 #ifndef INDEVOS_NO_BUILTIN_MALLOC
 static inline void* malloc(size_t size) {

@@ -619,7 +619,11 @@ void vfs_seed_standard_layout(void) {
 
     {
         extern int tmpfs_mount_tmp(void);
+        extern bool tmpfs_home_active(void);
         tmpfs_mount_tmp();
+        if (tmpfs_home_active())        /* now writable: the loop above got EROFS */
+            for (int i = 0; dirs[i]; i++)
+                if (!strncmp(dirs[i], "/home/user/", 11)) vfs_mkdir_p(dirs[i]);
     }
 
     if (!vfs_exists("/home/user/Documents/readme.txt")) {

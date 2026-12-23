@@ -156,6 +156,16 @@ desktop_window_t *desktop_find_window_by_pixels(const void *pixels);
 /** Small transient notification above the dock (copied; ~3.5 s). */
 void  desktop_toast(const char *msg);
 void  desktop_icons_changed(void);
+/** Popup menu at screen x,y; @cb gets the chosen index.  @items must stay valid. */
+void  desktop_context_menu(int x, int y, const char *const *items, int n, void (*cb)(int));
+/** Screen position of a window's client area. */
+void  desktop_client_origin(const desktop_window_t *w, int *x, int *y);
+/** Modal rename / delete dialogs for a path (they do the operation on OK). */
+void  desktop_ask_rename(const char *path, bool isdir);
+void  desktop_ask_delete(const char *path, bool isdir);
+void  desktop_launch_browser(void);
+/** Start the desktop at boot when /etc/indevos/autostart-desktop exists. */
+void  desktop_autostart_poll(void);
 void  desktop_destroy_window(desktop_window_t *win);
 void  desktop_destroy_windows_for_pid(uint32_t pid);
 void  desktop_raise_window(desktop_window_t *win);

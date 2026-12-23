@@ -30,7 +30,7 @@ ROOTFS_MB=160
 [[ "${GIT_TOOLS:-1}" != 0 && -d tests/dynlink/build/git_tools/bin ]] && ROOTFS_MB=192
 
 # Real userspace tools (apps/*.c). Not demos or tests
-# (udp_test, tcp_test, sdl_user_demo, example_widgets_demo, herb_engine, ...).
+# (udp_test, tcp_test, sdl_user_demo, example_widgets_demo, ...).
 UTILS=(
     ls sh cat clear cp date echo grep head help
     mkdir mv neofetch pwd rm stopwatch touch wc
@@ -93,6 +93,25 @@ for t in fakemouse fakekbd faketablet; do
 done
 # /dev/wm demo client (tests/wm/wmdemo.c + userlib/libwm), built by tests/wm/build_wm.sh.
 [[ -f tests/wm/build/wmdemo.exe ]] && mcopy -o -i "$ROOTFS" tests/wm/build/wmdemo.exe ::/bin/wmdemo.exe && echo "    /bin/wmdemo.exe (static musl, /dev/wm demo)"
+# Desktop picture viewer + sample pictures (apps/gui), built by apps/gui/build_gui.sh.
+if [[ -f apps/gui/build/imgview.exe ]]; then
+    mcopy -o -i "$ROOTFS" apps/gui/build/imgview.exe ::/bin/imgview.exe
+    mmd -D s -i "$ROOTFS" ::/home ::/home/user ::/home/user/Pictures ::/usr ::/usr/share ::/usr/share/pictures 2>/dev/null </dev/null || true
+    for f in apps/gui/build/pictures/*; do
+        [[ -f $f ]] && mcopy -o -i "$ROOTFS" "$f" ::/home/user/Pictures/ </dev/null && mcopy -o -i "$ROOTFS" "$f" ::/usr/share/pictures/ </dev/null
+    done
+    echo "    /bin/imgview.exe (static musl, /dev/wm picture viewer) + sample pictures"
+fi
+# A first C program for "tcc -o hello hello.c" on the welcome screen.
+mmd -D s -i "$ROOTFS" ::/home ::/home/user 2>/dev/null </dev/null || true
+mcopy -o -i "$ROOTFS" examples/hello.c ::/home/user/hello.c </dev/null
+# AUTOSTART_DESKTOP=1: boot straight into the desktop (needs the kernel.c hook
+# desktop_autostart_poll).  Off by default: the test gates type at the shell.
+if [[ "${AUTOSTART_DESKTOP:-0}" == 1 ]]; then
+    mmd -D s -i "$ROOTFS" ::/etc ::/etc/indevos 2>/dev/null </dev/null || true
+    printf 'start the desktop at boot\n' | mcopy -o -i "$ROOTFS" - ::/etc/indevos/autostart-desktop
+    echo "    /etc/indevos/autostart-desktop"
+fi
 # SDL2 (static, inDevOS /dev/wm video driver) demo and Chocolate Doom, built by tests/sdl2/build_sdl2.sh.
 [[ -f tests/sdl2/build/sdl2demo.exe ]] && mcopy -o -i "$ROOTFS" tests/sdl2/build/sdl2demo.exe ::/bin/sdl2demo.exe && echo "    /bin/sdl2demo.exe (static musl, SDL2 demo/selftest)"
 [[ -f tests/sdl2/build/chocolate-doom.exe ]] && mcopy -o -i "$ROOTFS" tests/sdl2/build/chocolate-doom.exe ::/bin/chocolate-doom.exe && echo "    /bin/chocolate-doom.exe (static musl, SDL2; -iwad /doom1.wad)"
@@ -141,7 +160,7 @@ fi
 # Unmodified Ubuntu/Debian glibc programs + their shared libraries
 # (tests/dynlink/build_glibc_apps.sh) as /usr/bin/<name> and
 # /lib/x86_64-linux-gnu/<soname>.  PATH stays /bin:/ so busybox applets keep
-# winning; run these by full path (/usr/bin/ls ...).  GLIBC_APPS=0 skips them.
+# winning: PATH is /bin:/usr/bin:/ (use /usr/bin/ls for the GNU version).  GLIBC_APPS=0 skips them.
 GA=$DYN/glibc_apps
 if [[ "${GLIBC_APPS:-1}" != 0 && -d $GA/bin && -f $DYN/glibc/libc.so.6 ]]; then
     mmd -D s -i "$ROOTFS" ::/usr ::/usr/bin ::/lib ::/lib/x86_64-linux-gnu 2>/dev/null </dev/null || true
@@ -156,6 +175,9 @@ fi
 # /usr/lib/ssl/openssl.cnf.  GIT_TOOLS=0 skips them.
 GT=$DYN/git_tools
 if [[ "${GIT_TOOLS:-1}" != 0 && -d $GT/bin && -f $DYN/glibc/libc.so.6 ]]; then
+    # No glibc "less" on the image: git log/diff print straight to the terminal.
+    mmd -D s -i "$ROOTFS" ::/etc 2>/dev/null </dev/null || true
+    printf '[core]\n\tpager = cat\n' | mcopy -o -i "$ROOTFS" - ::/etc/gitconfig
     mmd -D s -i "$ROOTFS" ::/usr ::/usr/bin ::/usr/lib ::/usr/lib/git-core ::/usr/lib/ssl ::/usr/share ::/usr/share/git-core ::/lib ::/lib/x86_64-linux-gnu 2>/dev/null </dev/null || true
     ngt=0
     for f in "$GT"/lib/*; do [[ -f $f ]] && mcopy -o -i "$ROOTFS" "$f" "::/lib/x86_64-linux-gnu/$(basename "$f")" </dev/null && ngt=$((ngt + 1)); done
@@ -250,7 +272,9 @@ if [[ -n "$TCC_STAGE" && -x "$TCC_STAGE/bin/tcc.exe" ]]; then
     done
     echo "    /bin/{cc,gcc,c99}.exe (= tcc.exe)"
     mcopy -o -s -i "$ROOTFS" "$TCC_STAGE/usr" ::/
-    if ls "$TCC_STAGE"/home/user/*.c >/dev/null 2>&1; then
+    # Compiler test programs (a.c, work.c, mk/ ...): wanted by
+    # tests/tcc/verify_tcc.sh, clutter in a user's home.  TCC_TEST_FILES=1 ships them.
+    if [[ "${TCC_TEST_FILES:-0}" == 1 ]] && ls "$TCC_STAGE"/home/user/*.c >/dev/null 2>&1; then
         mcopy -o -i "$ROOTFS" "$TCC_STAGE"/home/user/*.c ::/home/user/
     fi
     # Self-hosting extras: static musl GNU make and a tiny make demo.
@@ -262,7 +286,7 @@ if [[ -n "$TCC_STAGE" && -x "$TCC_STAGE/bin/tcc.exe" ]]; then
         mcopy -o -i "$ROOTFS" "$TCC_STAGE/bin/make.exe" ::/bin/make.exe
         echo "    /bin/make.exe (static musl GNU make)"
     fi
-    if [[ -d "$TCC_STAGE/home/user/mk" ]]; then
+    if [[ "${TCC_TEST_FILES:-0}" == 1 && -d "$TCC_STAGE/home/user/mk" ]]; then
         mcopy -o -s -i "$ROOTFS" "$TCC_STAGE/home/user/mk" ::/home/user/
     fi
     # TinyCC's own source (tests/tcc/build_tcc_src.sh) so tcc can rebuild

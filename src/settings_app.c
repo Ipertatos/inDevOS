@@ -230,6 +230,10 @@ void settings_app_on_mouse(int rx, int ry, bool down) {
     set_row_action(row);
 }
 
+void settings_app_request_redraw(const desktop_window_t *win) {
+    if (settings_app_is_window(win)) set_need = true;
+}
+
 bool settings_app_tick(void) {
     if (!settings_app_is_open() || !set_need) return false;
     klock(&set_win->content_lock);

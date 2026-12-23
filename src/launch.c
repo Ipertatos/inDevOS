@@ -48,9 +48,13 @@ static const char launch_default_conf[] =
     "ext ini -> notepad\n"
     "ext lua -> lua\n"
     "ext wad -> doom\n"
-    "ext png -> toast Image viewer is not available yet\n"
-    "ext bmp -> toast Image viewer is not available yet\n"
-    "ext jpg -> toast Image viewer is not available yet\n";
+    "ext png -> /bin/imgview.exe %f\n"
+    "ext bmp -> /bin/imgview.exe %f\n"
+    "ext jpg -> /bin/imgview.exe %f\n"
+    "ext jpeg -> /bin/imgview.exe %f\n"
+    "ext gif -> /bin/imgview.exe %f\n"
+    "ext html -> /bin/netsurf file://%f\n"
+    "ext htm -> /bin/netsurf file://%f\n";
 
 typedef struct { char ext[16]; char act[LAUNCH_ACT]; } launch_rule_t;
 static launch_rule_t launch_rules[LAUNCH_RULES];
@@ -101,6 +105,9 @@ static void launch_parse(const char *s, int n) {
         } else {
             continue;
         }
+        /* Disks installed before the viewer existed still carry this rule. */
+        if (strncmp(act, "toast Image viewer is not available", 35) == 0)
+            act = (char *)"/bin/imgview.exe %f";
         kstrncpy(r->act, act, sizeof(r->act));
         int al = (int)strlen(r->act);
         while (al > 0 && (r->act[al - 1] == ' ' || r->act[al - 1] == '\t'))
@@ -195,6 +202,12 @@ static void launch_dir_of(const char *path, char *out, int n) {
 
 static int launch_spawn(const char *prog, char *const argv[], const char *cwd,
                         const char *const envp[]) {
+    /* Live CD with an older disk as /: the program may only be on the CD. */
+    char cd[192];
+    if (prog[0] == '/' && !vfs_exists(prog)) {
+        snprintf(cd, sizeof(cd), "/cdrom%s", prog);
+        if (vfs_exists(cd)) prog = cd;
+    }
     int pid = exec_spawn_ex(prog, argv, cwd, envp);
     serial_printf("[launch] spawn %s cwd=%s -> pid %d\n", prog, cwd ? cwd : "-", pid);
     if (pid > 0) launch_track(pid);
@@ -332,18 +345,27 @@ static int launch_split(char *q, char **argv, int max) {
     return argc;
 }
 
+static int launch_exec_in(const char *name, const char *exec, const char *dir);
+
 static int launch_shortcut_run(const char *path) {
     launch_shortcut_t s;
     const char *name = launch_basename(path);
     if (!launch_read_shortcut(path, &s)) { launch_fail("Bad shortcut", name); return -1; }
     char dir[256];
     launch_dir_of(path, dir, sizeof(dir));
-    static char cmd[192];
-    int l = 0;
-    while (s.exec[l] && l < (int)sizeof(cmd) - 1) { cmd[l] = s.exec[l]; l++; }
-    cmd[l] = '\0';
     serial_printf("[launch] shortcut %s: Name='%s' Exec='%s' Icon='%s'\n",
                   path, s.name, s.exec, s.icon);
+    return launch_exec_in(name, s.exec, dir);
+}
+
+int launch_exec_line(const char *name, const char *exec) {
+    serial_printf("[launch] exec '%s': %s\n", name, exec);
+    return launch_exec_in(name, exec, "/home/user");
+}
+
+static int launch_exec_in(const char *name, const char *exec, const char *dir) {
+    static char cmd[192];
+    kstrncpy(cmd, exec, sizeof(cmd));
     /* Exec=terminal-run <shell command line>: a terminal window runs it. */
     {
         static const char tr[] = "terminal-run ";
@@ -505,27 +527,25 @@ int launch_open_path(const char *path, bool is_dir) {
         return 0;
     }
 
-    /* Generic command line with %f / %d substitution. */
-    static char cmd[LAUNCH_ACT + 512];
-    int o = 0;
-    for (const char *p = act; *p && o < (int)sizeof(cmd) - 1; p++) {
-        if (p[0] == '%' && (p[1] == 'f' || p[1] == 'd')) {
-            const char *sub = p[1] == 'f' ? path : dir;
-            while (*sub && o < (int)sizeof(cmd) - 1) cmd[o++] = *sub++;
-            p++;
-        } else {
-            cmd[o++] = *p;
+    /* Generic command line with %f / %d substitution.  Split first, so a path
+     * with spaces stays one argument. */
+    static char act_buf[LAUNCH_ACT], cmd[LAUNCH_ACT + 1100];
+    char *words[12], *argv[12];
+    kstrncpy(act_buf, act, sizeof(act_buf));
+    int argc = launch_split(act_buf, words, 12), o = 0;
+    for (int i = 0; i < argc; i++) {
+        argv[i] = &cmd[o];
+        for (const char *p = words[i]; *p && o < (int)sizeof(cmd) - 1; p++) {
+            if (p[0] == '%' && (p[1] == 'f' || p[1] == 'd')) {
+                const char *sub = p[1] == 'f' ? path : dir;
+                while (*sub && o < (int)sizeof(cmd) - 1) cmd[o++] = *sub++;
+                p++;
+            } else {
+                cmd[o++] = *p;
+            }
         }
-    }
-    cmd[o] = '\0';
-    char *argv[12];
-    int argc = 0;
-    char *q = cmd;
-    while (*q && argc < 11) {
-        while (*q == ' ') *q++ = '\0';
-        if (!*q) break;
-        argv[argc++] = q;
-        while (*q && *q != ' ') q++;
+        if (o >= (int)sizeof(cmd) - 1) { launch_fail("Path too long:", name); return -1; }
+        cmd[o++] = '\0';
     }
     argv[argc] = NULL;
     if (argc == 0) { launch_fail("Bad association for", name); return -1; }

@@ -106,6 +106,11 @@ int ext4_mount(uint8_t device_id, uint32_t partition_lba) {
         goto out;
     }
 
+    if (!(ext4_fs.superblock.s_state & 1) || (ext4_fs.superblock.s_state & 2))
+        printf("[fsck] ext volume (device %u) %s - check it with e2fsck -f\n", device_id,
+               (ext4_fs.superblock.s_state & 2) ? "has recorded errors" : "was not cleanly unmounted");
+    else
+        serial_printf("[fsck] ext volume (device %u) clean\n", device_id);
     ext4_fs.block_size       = 1024U << ext4_fs.superblock.s_log_block_size;
     ext4_fs.inode_size       = ext4_fs.superblock.s_inode_size;
     ext4_fs.inodes_per_group = ext4_fs.superblock.s_inodes_per_group;
@@ -1127,6 +1132,8 @@ int ext4_remove_directory(const char *path) {
 /* ================================================================
  *  Sync – write superblock and BGDT back to disk
  * ================================================================ */
+
+int fsck_ext4_mounted(void) { return ext4_fs.mounted ? 1 : 0; }
 
 int ext4_sync(void) {
     ext4_enter();

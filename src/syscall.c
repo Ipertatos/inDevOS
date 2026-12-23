@@ -4773,10 +4773,16 @@ int sys_nanosleep(const timespec_ind_t *req, timespec_ind_t *rem) {
         /* Sleeping parent: held fork newborns must get to run meanwhile
          * (they were only released by a blocking wait). */
         fork_release_pending(sp_);
+        extern thread_t *smp_get_bsp_boot_thread(void);
+        bool on_kmain = scheduler_get_current_thread() == smp_get_bsp_boot_thread();
         while (!sys_wait_expired_us(dl)) {
             if (proc_signal_interrupts(sp_))
                 return -EINTR;
-            sys_wait_inplace_us(dl, true);
+            /* Only on CPU0 (kmain's CPU) is the sleep made preemptible; on
+             * the APs the precise in-place wait stays (Doom/SDL pacing, and
+             * a sleeping thread must not migrate onto CPU0 and crowd kmain). */
+            if (on_kmain || smp_cpu_index_fast() != 0) sys_wait_inplace_us(dl, true);
+            else sys_wait_step_us(dl);   /* preemptible: kmain can run */
         }
     }
     return 0;

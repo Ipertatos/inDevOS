@@ -490,14 +490,3 @@ run-phase4: os.iso
 
 .PHONY: all clean debug-build debug-run rungpu test-usb test-usb-iso test-usb-run sdl-test run-audio run-xhci run-smp run-phase6 run-virtio-gpu run-phase4 install-iso
 
-# Fetch herb-engine-C-3D as external third-party source files
-fetch-herb-engine:
-	bash scripts/fetch_herb_engine.sh
-
-.PHONY: fetch-herb-engine
-
-# User-space herb engine (requires host x86_64-linux-gnu-gcc; see docs/HERB_ENGINE_INDEVOS.md)
-herb-engine.exe: apps/herb_engine_indevos.c build_userapp.sh include/herb_indevos_compat.h include/syscalls.h
-	bash build_userapp.sh apps/herb_engine_indevos.c herb_engine.exe
-
-.PHONY: herb-engine.exe
