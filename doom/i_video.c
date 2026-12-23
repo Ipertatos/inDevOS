@@ -329,25 +329,6 @@ void I_UpdateNoBlit(void)
 }
 
 
-extern uint64_t get_ticks(void);
-extern void hpet_sleep_counter(uint64_t ms);
-
-/* Cap presents at TICRATE so a frame that did not sleep still cannot
- * spin the CPU. TryRunTics waits on the same clock; if it already slept,
- * this deadline is in the past and the call is a no-op. */
-static void doom_pace_frame(void)
-{
-    static uint64_t next_ms;
-    uint64_t now = get_ticks();
-    if (next_ms && now < next_ms) {
-        uint64_t wait = next_ms - now;
-        if (wait > 100)
-            wait = 100;
-        hpet_sleep_counter(wait);
-    }
-    next_ms = get_ticks() + (1000 / TICRATE);
-}
-
 void I_FinishUpdate(void)
 {
     int x, y;
@@ -381,7 +362,6 @@ void I_FinishUpdate(void)
     }
     if (use_desktop_composite) {
         indevos_desktop_composite(rgba_native, DOOM_WIDTH, DOOM_HEIGHT);
-        doom_pace_frame();
         return;
     }
 
@@ -392,7 +372,6 @@ void I_FinishUpdate(void)
                                DOOM_WIDTH, DOOM_HEIGHT) != 0)
         return;
     SDL_RenderPresent(sdl_renderer);
-    doom_pace_frame();
 }
 
 void I_ReadScreen(byte *scr)

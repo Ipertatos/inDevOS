@@ -2,6 +2,7 @@
 #include "../include/sdl_kernel_log.h"
 #include "hpet.h"
 #include "ktime.h"
+#include "thread.h"
 #include "utils.h"
 #include "mem.h"
 #include "term.h"
@@ -62,12 +63,12 @@ void SDL_Delay(uint32_t ms) {
     /* Yield to the scheduler (or pause until HPET advances if it is not
      * running yet). Never busy-spin on SDL_GetTicks for short delays —
      * that path previously hung forever when the timebase was wrong. */
-    if (!timer_initialized) {
+    if (!global_scheduler.scheduler_running) {
         hpet_sleep(ms);
         return;
     }
 
-    ktime_yield_until(ktime_deadline_ms(ms));
+    ktime_sleep_until_us(ktime_now_us() + (uint64_t)ms * 1000u);
 }
 
 uint64_t SDL_GetPerformanceCounter(void) {

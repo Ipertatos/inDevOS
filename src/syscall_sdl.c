@@ -12,6 +12,7 @@
 #include "settings_app.h"
 #include "welcome.h"
 #include "profiler.h"
+#include "proftrace.h"
 #include "../include/SDL.h"
 #include "../include/sdl_kernel_log.h"
 
@@ -340,6 +341,9 @@ int sys_desktop_composite(const void *user_pixels, uint32_t w, uint32_t h) {
      * compositor (DOOM) never call SDL_RenderPresent, so 'prof stats' used to
      * report frames=0 for them. */
     profiler_on_frame_present((uint64_t)pid);
-    return desktop_sys_composite(pid, user_pixels, w, h);
+    uint64_t pt0 = pt_begin();
+    int rc = desktop_sys_composite(pid, user_pixels, w, h);
+    pt_end(PT_SPAN_APP_PRESENT, pt0);
+    return rc;
 }
 

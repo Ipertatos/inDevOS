@@ -414,6 +414,16 @@ void init_apic(madt_t *madt){
     apic_eoi();
 }
 
+/* Profiler capture mode: the scheduler period in timer counts, and a restart
+ * of this CPU's timer with another count. */
+uint32_t apic_timer_period_count(void) {
+    return (uint32_t)(((uint64_t)lapic_calibrated_count * LAPIC_SCHED_PERIOD_US) /
+                      LAPIC_CALIBRATION_US);
+}
+void apic_timer_rearm(uint32_t count) {
+    apic_write(lapic_addr, LAPIC_INITCNT_REG, count);
+}
+
 /* Re-enable the LAPIC periodic timer (vector 32).
  * This is called after all boot initialisation to provide a reliable
  * heartbeat that wakes the CPU from HLT even if HPET is absent or

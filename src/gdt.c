@@ -44,7 +44,7 @@ void gdt_set_entry(int num, uint64_t base, uint64_t limit, uint8_t access, uint8
  *   0x28 (5): TSS (takes up 2 entries)
  *
  * For SYSCALL: STAR[47:32] = 0x08  -> kernel CS=0x08, kernel SS=0x08+8=0x10
- * For SYSRET:  STAR[63:48] = 0x10  -> user SS=0x10+8=0x18|3=0x1B, user CS=0x10+16=0x20|3=0x23
+ * For SYSRET:  STAR[63:48] = 0x13  -> user SS=0x13+8=0x1B, user CS=0x13+16=0x23
  */
 void gdt_init(){
     gdt_pointer.limit_low = (sizeof(gdt_entry_t) * GDTSEGMENTS) - 1;

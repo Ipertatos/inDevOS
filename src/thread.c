@@ -319,7 +319,8 @@ static void rq_note_del(per_cpu_t *cpu) {
 static uint32_t pick_least_loaded_cpu(void) {
     uint32_t best = 0;
     uint32_t best_load = ~0u;
-    for (uint32_t c = 0; c < MAX_CPUS; c++) {
+    for (uint32_t i = 1; i <= MAX_CPUS; i++) {
+        uint32_t c = i % MAX_CPUS;      /* CPU0 last: it runs the desktop */
         if (!cpu_data[c].online) continue;
         uint32_t load = cpu_data[c].ready_count;
         thread_t *cur = cpu_data[c].current_thread;
@@ -743,6 +744,16 @@ thread_t* scheduler_pick_user_thread(void) {
     return picked;
 }
 
+/* Is a CPU other than CPU0 idle, with nothing queued? */
+static bool other_cpu_idle(void) {
+    for (uint32_t c = 1; c < MAX_CPUS; c++)
+        if (cpu_data[c].online && !cpu_data[c].ready_count &&
+            cpu_data[c].idle_thread &&
+            cpu_data[c].current_thread == cpu_data[c].idle_thread)
+            return true;
+    return false;
+}
+
 thread_t* scheduler_pick_preempt_thread(void) {
     uint64_t flags = irq_save();
     spinlock_lock(&global_scheduler.scheduler_lock);
@@ -754,7 +765,18 @@ thread_t* scheduler_pick_preempt_thread(void) {
     thread_t *picked = _pick_from_cpu(local, true, false, false);
     if (!picked)
         picked = _pick_from_cpu(local, false, true, my_id == 0);
-    if (!picked) {
+    /* CPU0 runs the desktop. It takes programs from other CPUs only when no
+     * other CPU is free to do so at its next tick; after a few refusals in a
+     * row it takes one anyway. */
+    static uint32_t cpu0_refused;
+    bool steal = true;
+    if (!picked && my_id == 0) {
+        if (other_cpu_idle() && ++cpu0_refused < 8)
+            steal = false;
+        else
+            cpu0_refused = 0;
+    }
+    if (!picked && steal) {
         for (uint32_t c = 0; c < MAX_CPUS && !picked; c++) {
             if (c == my_id || !cpu_data[c].online) continue;
             picked = _pick_from_cpu(&cpu_data[c], true, false, false);

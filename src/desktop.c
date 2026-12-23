@@ -44,6 +44,7 @@
 #include "settings.h"
 #include "vconsole.h"
 #include "launch.h"
+#include "proftrace.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -429,6 +430,24 @@ static void dt_damage_window(const desktop_window_t *w) {
     dt_win_frame(w, &fx, &fy, &fw, &fh);
     dt_damage_add(fx - DESKTOP_SHADOW_PAD, fy - 2,
                   fw + DESKTOP_SHADOW_PAD * 2, fh + DESKTOP_SHADOW_PAD + 4);
+}
+
+/* Where the window being moved or resized is on screen. Set by the first
+ * pointer move after a frame, used and cleared by the next frame, which then
+ * repaints only the old and the new place of the window. (Per-frame damage is
+ * reset after the pointer pipeline has run, so it cannot be added directly.)
+ * Protected by desktop_lock. */
+static volatile uint32_t dt_moved_id = 0;
+static int dt_moved_x, dt_moved_y, dt_moved_w, dt_moved_h;
+
+/* Call before the window changes. */
+static void dt_move_begin(const desktop_window_t *w) {
+    if (dt_moved_id == w->id)
+        return;
+    if (dt_moved_id)
+        dt_dirty = true;            /* two windows in one frame: repaint all */
+    dt_win_frame(w, &dt_moved_x, &dt_moved_y, &dt_moved_w, &dt_moved_h);
+    dt_moved_id = w->id;
 }
 
 static bool dt_set_content_size(desktop_window_t *w, int nw, int nh) {
@@ -1306,12 +1325,23 @@ static void dt_present_backbuffer(int x0, int y0, int x1, int y1) {
     if (!dt_backbuffer || !fb) return;
     r_target_t src;
     r_target_init(&src, dt_backbuffer, (int)dt_bb_w, (int)dt_bb_h, (int)dt_bb_pitch_pix);
+    uint64_t pt0 = pt_begin();
     r_copy_rect(&src, fb->address, fb->pitch, x0, y0, x1, y1);
+    pt_end(PT_SPAN_BBCOPY, pt0);
 }
 
 /* Nearest-neighbour scale of the client buffer into a screen rectangle.
  * Used by fullscreen so the client's pixels fill the display without
- * resizing (and freeing) the buffer Doom/SDL still owns. */
+ * resizing (and freeing) the buffer Doom/SDL still owns.
+ * Each source row is stretched once into a line in normal memory and copied
+ * to every screen row that shows it: dst can be the framebuffer, which is slow
+ * to read back. The column map is kept until the sizes change. */
+#define DT_SCALE_MAX_W 8192
+static spinlock_t dt_scale_lock;
+static uint16_t dt_scale_map[DT_SCALE_MAX_W];
+static uint32_t dt_scale_line[DT_SCALE_MAX_W];
+static int dt_scale_sw, dt_scale_dw;
+
 static void dt_scale_client_to(desktop_window_t *win,
                                uint32_t *dst, int dst_pitch_pix,
                                int dx, int dy, int dw, int dh,
@@ -1319,26 +1349,36 @@ static void dt_scale_client_to(desktop_window_t *win,
     int sw = win->content_w;
     int sh = win->content_h;
     int sp = (int)(win->pixel_pitch / 4u);
-    if (!dst || !win->pixels || sw < 1 || sh < 1 || dw < 1 || dh < 1 || sp < 1)
+    if (!dst || !win->pixels || sw < 1 || sh < 1 || dw < 1 || dh < 1 || sp < 1 ||
+        dw > DT_SCALE_MAX_W || sw > 65535)
+        return;
+    int x0 = clip_x0 > dx ? clip_x0 - dx : 0;
+    int y0 = clip_y0 > dy ? clip_y0 - dy : 0;
+    int x1 = clip_x1 < dx + dw ? clip_x1 - dx : dw;
+    int y1 = clip_y1 < dy + dh ? clip_y1 - dy : dh;
+    if (x0 >= x1 || y0 >= y1)
         return;
     klock(&win->content_lock);
-    for (int y = 0; y < dh; y++) {
-        int py = dy + y;
-        if (py < clip_y0 || py >= clip_y1)
-            continue;
-        int sy = (int)(((int64_t)y * sh) / dh);
-        if (sy >= sh) sy = sh - 1;
-        const uint32_t *srow = win->pixels + (size_t)sy * (size_t)sp;
-        uint32_t *drow = dst + (size_t)py * (size_t)dst_pitch_pix;
-        for (int x = 0; x < dw; x++) {
-            int px = dx + x;
-            if (px < clip_x0 || px >= clip_x1)
-                continue;
-            int sx = (int)(((int64_t)x * sw) / dw);
-            if (sx >= sw) sx = sw - 1;
-            drow[px] = srow[sx] | 0xFF000000u;
-        }
+    klock(&dt_scale_lock);
+    if (dt_scale_sw != sw || dt_scale_dw != dw) {
+        for (int x = 0; x < dw; x++)
+            dt_scale_map[x] = (uint16_t)(((int64_t)x * sw) / dw);
+        dt_scale_sw = sw;
+        dt_scale_dw = dw;
     }
+    int have = -1;
+    for (int y = y0; y < y1; y++) {
+        int sy = (int)(((int64_t)y * sh) / dh);
+        if (sy != have) {
+            const uint32_t *srow = win->pixels + (size_t)sy * (size_t)sp;
+            for (int x = x0; x < x1; x++)
+                dt_scale_line[x] = srow[dt_scale_map[x]] | 0xFF000000u;
+            have = sy;
+        }
+        memcpy(dst + (size_t)(dy + y) * (size_t)dst_pitch_pix + (size_t)(dx + x0),
+               dt_scale_line + x0, (size_t)(x1 - x0) * 4u);
+    }
+    kunlock(&dt_scale_lock);
     kunlock(&win->content_lock);
 }
 
@@ -1359,8 +1399,9 @@ static bool dt_present_window_fast(desktop_window_t *win) {
             return false;
     }
     /* Fullscreen enter/leave sets dt_dirty. A client-rect blit would
-     * leave the previous fullscreen (or chrome) pixels on screen. */
-    if (dt_dirty)
+     * leave the previous fullscreen (or chrome) pixels on screen. The same
+     * goes for a window that moved since the last frame. */
+    if (dt_dirty || dt_moved_id)
         return false;
 
     if (win->fullscreen) {
@@ -2112,20 +2153,22 @@ static void dt_wm_apply_drag_resize(void) {
     klock(&desktop_lock);
     for (desktop_window_t *w = win_bottom; w; w = w->next) {
         if (w->dragging && !w->maximized) {
-            dt_damage_window(w);
-            w->x = dt_mouse_x - w->drag_off_x;
-            w->y = dt_mouse_y - w->drag_off_y;
-            if (w->y < DESKTOP_MENUBAR_H)
-                w->y = DESKTOP_MENUBAR_H;
+            int nx = dt_mouse_x - w->drag_off_x;
+            int ny = dt_mouse_y - w->drag_off_y;
+            if (ny < DESKTOP_MENUBAR_H)
+                ny = DESKTOP_MENUBAR_H;
             {   /* keep part of the title bar reachable */
                 int sw = (int)fb_get_width(), sh = (int)fb_get_height();
-                if (w->y > sh - DESKTOP_TITLEBAR_H - 4) w->y = sh - DESKTOP_TITLEBAR_H - 4;
-                if (w->x > sw - 64) w->x = sw - 64;
-                if (w->x + w->content_w < 120) w->x = 120 - w->content_w;
+                if (ny > sh - DESKTOP_TITLEBAR_H - 4) ny = sh - DESKTOP_TITLEBAR_H - 4;
+                if (nx > sw - 64) nx = sw - 64;
+                if (nx + w->content_w < 120) nx = 120 - w->content_w;
             }
-            dt_damage_window(w);
+            if (nx != w->x || ny != w->y) {
+                dt_move_begin(w);
+                w->x = nx;
+                w->y = ny;
+            }
             dt_grab_id = w->id;
-            dt_dirty = true;
             break;
         }
         if (w->resize_edges) {
@@ -2159,13 +2202,13 @@ static void dt_wm_apply_drag_resize(void) {
                 nh -= DESKTOP_MENUBAR_H - ny;
                 ny = DESKTOP_MENUBAR_H;
             }
-            dt_damage_window(w);
-            w->x = nx;
-            w->y = ny;
-            dt_set_content_size(w, nw, nh);
-            dt_damage_window(w);
+            if (nx != w->x || ny != w->y || nw != w->content_w || nh != w->content_h) {
+                dt_move_begin(w);
+                w->x = nx;
+                w->y = ny;
+                dt_set_content_size(w, nw, nh);
+            }
             dt_grab_id = w->id;
-            dt_dirty = true;
             break;
         }
     }
@@ -2997,7 +3040,7 @@ int desktop_count_visible_windows(void) {
 bool desktop_wm_needs_composite(void) {
     if (!desktop_running)
         return false;
-    if (dt_dirty)
+    if (dt_dirty || dt_moved_id)
         return true;
     if (dt_start_open || dt_switcher_open)
         return true;
@@ -3117,9 +3160,11 @@ static void dt_output_region(int dmg_x0, int dmg_y0, int dmg_x1, int dmg_y1) {
             }
         }
     }
+    uint64_t pt0 = pt_begin();
     gpu_hal_present_rect((uint32_t)dmg_x0, (uint32_t)dmg_y0,
                          (uint32_t)(dmg_x1 - dmg_x0),
                          (uint32_t)(dmg_y1 - dmg_y0));
+    pt_end(PT_SPAN_GPU, pt0);
 
     /* With a compositor backbuffer the frame is already on the real
      * framebuffer (dt_present_backbuffer above) and on the GPU scanout
@@ -3141,6 +3186,7 @@ static void dt_output_region(int dmg_x0, int dmg_y0, int dmg_x1, int dmg_y1) {
 
 void desktop_composite_frame(void) {
     if (!desktop_running) return;
+    pt_ui_pass();
     wm_dev_focus_update(dt_focused_id);
     {   /* never paint over a text VT (sync-program present paths call us) */
         extern bool vconsole_graphics_active(void);
@@ -3153,7 +3199,7 @@ void desktop_composite_frame(void) {
      * check would skip every frame after the first because (now == dt_last_frame)
      * forever.  In that case, force a frame after ~150 calls so we still get a
      * usable refresh rate (compositor work itself is the real throttle). */
-    uint64_t now = hpet_get_ticks();
+    uint64_t now = hpet_get_ticks_fast();
     static uint64_t skipped_since_advance = 0;
     bool throttle_says_skip = (now - dt_last_frame) < 16;
     bool hpet_stalled       = (now == dt_last_frame) && skipped_since_advance > 150;
@@ -3176,6 +3222,7 @@ void desktop_composite_frame(void) {
     }
     skipped_since_advance = 0;
     dt_last_frame = now;
+    uint64_t pt_frame = pt_begin();
 
     /* Lazy backbuffer alloc — first call after mem is initialised. */
     dt_ensure_backbuffer();
@@ -3205,8 +3252,8 @@ void desktop_composite_frame(void) {
     bool buttons_diff  = (dt_mouse_btn != dt_last_mouse_btn_seen);
     bool clock_changed = false;
     {
-        uint64_t ms = hpet_get_ticks();
-        if (ms - dt_last_rtc_poll_ms >= DT_RTC_POLL_MS) {
+        uint64_t ms = hpet_get_ticks_fast();
+        if (ms > dt_last_rtc_poll_ms && ms - dt_last_rtc_poll_ms >= DT_RTC_POLL_MS) {
             dt_last_rtc_poll_ms = ms;
             rtc_read(&dt_panel_rtc_cache);
             uint64_t pack =
@@ -3235,6 +3282,16 @@ void desktop_composite_frame(void) {
 
     bool any_window_dirty = false;
     klock(&desktop_lock);
+    if (dt_moved_id) {
+        desktop_window_t *mw = dt_window_by_id(dt_moved_id);
+        dt_damage_add(dt_moved_x - DESKTOP_SHADOW_PAD, dt_moved_y - 2,
+                      dt_moved_w + DESKTOP_SHADOW_PAD * 2,
+                      dt_moved_h + DESKTOP_SHADOW_PAD + 4);
+        if (mw)
+            dt_damage_window(mw);
+        dt_moved_id = 0;
+        any_window_dirty = true;
+    }
     for (desktop_window_t *w = win_bottom; w; w = w->next) {
         /* Clear the flag before drawing: a client on another CPU may present
          * while this frame is rendered, and clearing afterwards lost that
@@ -3316,12 +3373,16 @@ void desktop_composite_frame(void) {
 
     /* Render every region into the backbuffer first, then push them all, so
      * scanout never shows a half-composed frame. */
+    uint64_t pt_render = pt_begin();
     for (int i = 0; i < nreg; i++)
         dt_render_region(regs[i].x0, regs[i].y0, regs[i].x1, regs[i].y1, scr_w, scr_h);
     dt_clip_clear();
+    pt_end(PT_SPAN_RENDER, pt_render);
 
     for (int i = 0; i < nreg; i++)
         dt_output_region(regs[i].x0, regs[i].y0, regs[i].x1, regs[i].y1);
+    pt_end(PT_SPAN_COMPOSITE, pt_frame);
+    pt_boot_first_frame();
 }
 
 void desktop_present_now(void) {
@@ -4136,7 +4197,7 @@ void desktop_destroy_windows_for_pid(uint32_t pid) {
 static void dt_reap_orphan_windows(void) {
     static uint64_t last;
     static uint32_t calls;
-    uint64_t now = hpet_get_ticks();
+    uint64_t now = hpet_get_ticks_fast();
     if (++calls < 400 && now >= last && now - last < 200)
         return;
     calls = 0;
@@ -4633,14 +4694,18 @@ int desktop_sys_composite(uint32_t pid, const void *user_pixels,
     }
     kunlock(&win->content_lock);
 
-    /* Doom presents a 320x200 buffer. Cap that path at 35 Hz on the PM timer
-     * (HLT pacing does not hold when HPET is absent). */
+    /* Safety cap for 320x200 clients that do not pace themselves. Doom does
+     * (one frame per tic, 35 Hz) and must not wait here too, so the cap is a
+     * bit above that rate. */
     if ((w == 320 && h == 200) ||
         (win->title[0] == 'D' && win->title[1] == 'O' && win->title[2] == 'O'))
-        ktime_pace_hz(35);
+        ktime_pace_hz(40);
 
-    if (dt_present_window_fast(win))
+    uint64_t pt0 = pt_begin();
+    if (dt_present_window_fast(win)) {
+        pt_end(PT_SPAN_APP_BLIT, pt0);
         return 0;
+    }
     win->dirty = true;
     desktop_present_now();
     return 0;

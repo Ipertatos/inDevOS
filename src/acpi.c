@@ -198,6 +198,8 @@ int system_sync_all(const char *why) {
         (void)storage_flush((uint8_t)d);
         nd++;
     }
+    if (!why || why[0] == 'p' || why[0] == 'r')
+        serial_set_sync();       /* power-off, reboot: no queued text left behind */
     if (!why || why[0] != 's')   /* sync(2) is frequent: stay quiet */
     serial_printf("[shutdown] %s: filesystems synced (vfs=%d fat32=%d ext=%d, %d disk caches flushed)\n",
                   why ? why : "sync", rv, rf, re, nd);

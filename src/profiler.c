@@ -3,6 +3,7 @@
  */
 
 #include "profiler.h"
+#include "proftrace.h"
 #include "atomic.h"
 #include "exec.h"
 #include "hpet.h"
@@ -833,9 +834,38 @@ void profiler_on_sdl_present(struct SDL_Window *window) {
 
 void profiler_cli(int argc, char **argv) {
     if (argc < 2) {
-        printf("Usage: prof start [div]|hist [div]|hist dump|stop|reset|stats|dump|flame|syscalls|overlay on|off|sample <n>\n");
+        printf("Usage: prof start | stop | report | dump | cap <secs> [delay]\n");
+        printf("  start/stop - capture stacks on every CPU, frame times, CPU load\n");
+        printf("  report     - summary of the capture; dump - full data on serial\n");
+        printf("  cap        - capture for <secs> after [delay] s, then dump by itself\n");
+        printf("Live counters: prof start <div>|hist [div]|hist dump|reset|stats|flame|syscalls|overlay on|off|sample <n>\n");
         printf("  flame    - folded stack samples (text flamegraph)\n");
         printf("  syscalls - time spent inside each syscall\n");
+        return;
+    }
+    /* Capture mode (proftrace.c). "prof start <div>" keeps the old one. */
+    if (kstrcmp(argv[1], "start") == 0 && argc == 2) {
+        int rc = pt_start();
+        if (rc) printf("prof: cannot start (%s)\n", rc == -1 ? "timer not running" : "out of memory");
+        else printf("prof: capturing on all CPUs; prof stop ends it\n");
+        return;
+    }
+    if (kstrcmp(argv[1], "cap") == 0) {
+        uint32_t secs = argc >= 3 ? (uint32_t)atoi(argv[2]) : 10;
+        uint32_t delay = argc >= 4 ? (uint32_t)atoi(argv[3]) : 0;
+        if (secs < 1 || secs > 600) secs = 10;
+        pt_capture_for(secs, delay);
+        printf("prof: %u s capture in %u s, dump follows on serial\n", (unsigned)secs, (unsigned)delay);
+        return;
+    }
+    if (kstrcmp(argv[1], "report") == 0) {
+        pt_report();
+        return;
+    }
+    if (kstrcmp(argv[1], "stop") == 0 && pt_running) {
+        pt_stop();
+        pt_report();
+        printf("prof dump sends the full data to the serial port\n");
         return;
     }
     if (kstrcmp(argv[1], "start") == 0) {
@@ -883,6 +913,7 @@ void profiler_cli(int argc, char **argv) {
         return;
     }
     if (kstrcmp(argv[1], "dump") == 0) {
+        if (pt_have_data()) { pt_dump(); printf("prof: dump sent\n"); return; }
         profiler_dump_ascii();
         return;
     }

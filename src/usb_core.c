@@ -562,7 +562,8 @@ void usb_core_init(void) {
 void usb_poll(void) {
     if (!usb_ready) return;
     static uint64_t last_us;
-    uint64_t now = ktime_now_us();
+    extern uint64_t hpet_get_ticks_fast(void);
+    uint64_t now = hpet_get_ticks_fast() * 1000u;
     if (now - last_us < 2000) return;
     last_us = now;
     if (!usb_trylock()) return;

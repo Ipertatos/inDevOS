@@ -6,8 +6,12 @@
 #include "string.h"
 #include "atomic.h"
 #include "partscan.h"
+#include "proftrace.h"
+
+uint64_t bootlog_flush_cycles;      /* boot-phase summary: time in log writes */
 
 extern uint64_t hpet_get_ticks(void);
+extern uint64_t hpet_get_ticks_fast(void);
 extern int printf(const char *fmt, ...);
 extern int snprintf(char *str, size_t size, const char *fmt, ...);
 
@@ -194,6 +198,7 @@ static inline uint8_t bl_inb(uint16_t p) { uint8_t v; __asm__ volatile("inb %1, 
  * (the faulting code may hold either). */
 void bootlog_panic_puts(const char *s) {
     bl_panic = true;
+    serial_panic_drain();       /* older text first */
     for (; *s; s++) {
         for (int i = 0; i < 100000 && !(bl_inb(0x3F8 + 5) & 0x20); i++) { }
         bl_outb(0x3F8, (uint8_t)*s);
@@ -248,6 +253,7 @@ void kmain_wd_tick(registers_t *r) {
     uint64_t hb = kmain_hb_ms;
     if (!hb) return;                                /* main loop not reached yet */
     uint64_t now = hpet_get_ticks();
+    if (now < hb) now = hb;                         /* two clocks, see hpet.h */
     char b[256];
     if (now - hb < KMAIN_WD_MS) {
         if (kmain_wd_on) {
@@ -272,19 +278,28 @@ void kmain_wd_tick(registers_t *r) {
 }
 
 void bootlog_tick(void) {
-    kmain_hb_ms = hpet_get_ticks();
+    serial_tx_early = false;    /* timer ticks send the serial text now */
+    kmain_hb_ms = hpet_get_ticks_fast();
+    serial_tx_tick();
     bl_q_drain();
+    pt_poll();
     if (!bl_on || bl_dirty == 0xFFFFFFFFu) return;
-    uint64_t now = hpet_get_ticks();
+    uint64_t now = hpet_get_ticks_fast();
+    if (now < bl_last_flush) return;
     /* every second for the first two minutes of uptime, then every 5 s */
     uint64_t period = now < 120000 ? 1000 : 5000;
     if (now - bl_last_flush >= period) bootlog_flush();
 }
 
 void bootlog_stage(const char *name) {
+    static bool first = true;
+    if (first) { first = false; serial_set_background(); }
+    pt_boot_stage(name);
     serial_printf("[stage] %s\n", name);
+    uint64_t t0 = pt_rdtsc();
     bl_q_drain();
     bootlog_flush();
+    bootlog_flush_cycles += pt_rdtsc() - t0;
 }
 
 /* Find an 8.3 name in the root directory: cluster, size, entry location. */

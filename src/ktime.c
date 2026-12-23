@@ -2,6 +2,8 @@
 #include "hpet.h"
 #include "thread.h"
 #include "serial.h"
+#include "proftrace.h"
+#include "kpoll.h"
 
 uint64_t ktime_now_ms(void) {
     /* hpet_get_ticks() already returns milliseconds (main counter divided by
@@ -50,8 +52,32 @@ void ktime_yield_until(uint64_t deadline_ms) {
         __asm__ volatile("sti; hlt" ::: "memory");
 }
 
+/* Sleep in a syscall until dl_us. A Ring-3 thread really sleeps: the CPU runs
+ * other threads or halts, with interrupts on (kpoll_wait_us ends the last
+ * 2.5 ms in place, so the wakeup is on time). Everyone else (kernel threads,
+ * programs run in the foreground on the boot thread) halts in place. */
+void ktime_sleep_until_us(uint64_t dl_us) {
+    extern thread_t *smp_get_bsp_boot_thread(void);
+    extern bool proc_kill_pending(struct process *p);
+    thread_t *cur = scheduler_get_current_thread();
+    if (!global_scheduler.scheduler_running || !cur || !cur->owner_process ||
+        cur == smp_get_bsp_boot_thread()) {
+        ktime_yield_until((dl_us + 999u) / 1000u);
+        return;
+    }
+    while (ktime_now_us() < dl_us) {
+        if (proc_kill_pending(cur->owner_process))
+            return;                     /* the syscall exit path ends it */
+        kpoll_wait_us(kpoll_snapshot(), dl_us, 0);
+    }
+}
+
+/* Frame-rate cap on a fixed time grid, one per process: a frame that is late
+ * by less than a period keeps the grid, so an app with its own, slower
+ * clock never waits here. */
 void ktime_pace_hz(uint32_t hz) {
-    static uint64_t next_ms;
+    static struct { uint32_t key; uint64_t next_us; } slot[8];
+    static uint32_t victim;
     static int logged;
     if (hz == 0)
         return;
@@ -60,22 +86,23 @@ void ktime_pace_hz(uint32_t hz) {
         serial_printf("[ktime] present cap %u Hz via %s\n",
                       hz, hpet_is_hardware() ? "HPET" : "PM/TSC clock");
     }
-    uint64_t period = 1000ull / hz;
-    if (period == 0)
-        period = 1;
-    uint64_t now = ktime_now_ms();
-    if (next_ms && now < next_ms) {
-        uint64_t deadline = next_ms;
-        if (deadline > now + 100)
-            deadline = now + 100;
-        /* Read the clock (HPET MMIO) only every 256 PAUSEs: a tight
-         * MMIO poll from the compositor and Doom presents (~28 ms per frame
-         * each) starves QEMU's main loop and stalls disk I/O completion. */
-        while (ktime_now_ms() < deadline) {
-            for (int i = 0; i < 256; i++)
-                __asm__ volatile("sti; pause" ::: "memory");
-        }
-        now = ktime_now_ms();
+    thread_t *cur = scheduler_get_current_thread();
+    uint32_t key = cur ? (uint32_t)cur->id + 1 : 1;
+    int s = -1;
+    for (int i = 0; i < 8; i++)
+        if (slot[i].key == key) s = i;
+    if (s < 0) {
+        s = (int)(__atomic_fetch_add(&victim, 1, __ATOMIC_RELAXED) & 7);
+        slot[s].key = key;
+        slot[s].next_us = 0;
     }
-    next_ms = now + period;
+    uint64_t period = 1000000ull / hz, now = ktime_now_us(), next = slot[s].next_us;
+    if (!next || now >= next + period || next > now + period) {
+        next = now;                     /* first frame, or far off: new grid */
+    } else if (now < next) {
+        uint64_t pt0 = pt_begin();
+        ktime_sleep_until_us(next);
+        pt_end(PT_SPAN_PACE, pt0);
+    }
+    slot[s].next_us = next + period;
 }

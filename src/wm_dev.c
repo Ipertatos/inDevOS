@@ -35,6 +35,7 @@
 #include "desktop.h"
 #include "wm_abi.h"
 #include "wm_dev.h"
+#include "proftrace.h"
 
 #define WM_EPERM   1
 #define WM_ENOENT  2
@@ -308,6 +309,7 @@ static long do_present(wm_conn_t *c, void *arg) {
     if (x1 > (int)sf->w) x1 = (int)sf->w;
     if (y1 > (int)sf->h) y1 = (int)sf->h;
     const uint8_t *src = sf->mem + (size_t)pr.buffer * sf->buf_size;
+    uint64_t pt0 = pt_begin();
     klock(&dw->content_lock);
     if (x1 > dw->content_w) x1 = dw->content_w;
     if (y1 > dw->content_h) y1 = dw->content_h;
@@ -318,6 +320,7 @@ static long do_present(wm_conn_t *c, void *arg) {
     }
     kunlock(&dw->content_lock);
     if (x1 > x0 && y1 > y0) desktop_damage_client_rect(dw, x0, y0, x1 - x0, y1 - y0);
+    pt_end(PT_SPAN_WM_PRESENT, pt0);
     if (exec_current_is_sync_program()) desktop_sync_pump();   /* kmain is blocked */
     return 0;
 }

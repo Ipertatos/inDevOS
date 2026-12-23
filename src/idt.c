@@ -20,6 +20,7 @@
 #include "lua_runtime.h"
 #include "smp.h"
 #include "profiler.h"
+#include "proftrace.h"
 #include "vconsole.h"
 #include "uaccess.h"
 #include "cpu.h"
@@ -106,6 +107,7 @@ static void exc_report(registers_t *r, const char *what) {
     irq_trace_format(b + o, (int)sizeof(b) - o - 64);
     while (o < (int)sizeof(b) - 1 && b[o]) o++;
     snprintf(b + o, sizeof(b) - o, "\n[PANIC] boot log flushed; CPU halted\n");
+    serial_set_sync();
     bootlog_panic_puts(b);
     bootlog_flush_emergency();
     extern void panic_screen_show(registers_t *r, const char *what, uint64_t cr2);
@@ -302,6 +304,7 @@ static void tty_timer_hook(registers_t *r) {
         process_alarm_tick();
         extern void kmain_wd_tick(registers_t *r);
         kmain_wd_tick(r);
+        serial_tx_tick();
     }
     if ((r->cs & 3) != 3) return;
     thread_t *cth = scheduler_get_current_thread();
@@ -903,6 +906,7 @@ static void handle_double_fault(registers_t* r) {
     print_stacktrace(r->rbp);
 
     serial_puts("\n DOUBLE FAULT IS UNRECOVERABLE -- HALTING CPU\n\n");
+    serial_set_sync();
 
     // Halt forever -- a double fault cannot be recovered
     for (;;) {
@@ -911,6 +915,11 @@ static void handle_double_fault(registers_t* r) {
 }
 
 void isr_handler(registers_t* r) {
+    /* Capture mode: extra sampling interrupt between two scheduler ticks. */
+    if (r->int_no == 32 && pt_timer_isr(r)) {
+        apic_eoi();
+        return;
+    }
     // CRITICAL FIX: Track interrupt context to prevent flanterm corruption
     enter_interrupt_context();
     if (r->int_no >= 32) irq_note((uint8_t)r->int_no);
@@ -1067,6 +1076,7 @@ void isr_handler(registers_t* r) {
         // Kernel-mode fault or no thread to switch to: unrecoverable.
         // Loop: an NMI wakes hlt, and falling through used to iretq back
         // into the faulting instruction.
+        serial_set_sync();
         for (;;) __asm__ volatile ("cli; hlt");
     }
     if(r->int_no == 32){

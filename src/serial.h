@@ -7,10 +7,20 @@
 // Global flag (defined in kernel.c) controlling whether serial output is enabled.
 extern bool serial_enabled;
 
+/* Output is queued and sent in the background (see serial.c). */
+extern volatile bool serial_tx_early;   /* before the main loop: clock reads send too */
+void serial_tx_tick(void);              /* send what fits now; any context, never waits */
+void serial_panic_drain(void);          /* send everything queued, ignoring locks */
+void serial_set_background(void);       /* boot: start queueing */
+void serial_set_sync(void);             /* the same, and from now on print unqueued */
+
 void serial_init(void);
 void serial_putc(char c);
 void serial_puts(const char *str);
 void serial_printf(const char *format, ...);
+void serial_raw_write(const char *buf, uint32_t len);
+uint64_t serial_boot_tsc_get(void);
+uint64_t serial_tsc_per_us(void);
 
 /* Calibrate TSC rate for boot-relative serial timestamps; call from hpet_init()
  * after hpet_freq is known, with the HPET counter running. */

@@ -723,9 +723,9 @@ void TryRunTics (void)
 	
 	if (lowtic < gametic/ticdup)
 	    I_Error ("TryRunTics: lowtic < gametic");
-	/* Yield a vblank instead of spinning until the next tic. */
+	/* Sleep until the next tic instead of spinning. */
 	if (lowtic < gametic/ticdup + counts)
-	    I_WaitVBL(1);
+	    I_WaitTic();
 				
 	// don't stay in here forever -- give the menu a chance to work
 	if (I_GetTime ()/ticdup - entertic >= 20)

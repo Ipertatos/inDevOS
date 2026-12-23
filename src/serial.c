@@ -59,6 +59,8 @@ static inline uint64_t serial_rdtsc(void) {
 extern bool serial_enabled;
 
 static uint64_t serial_boot_tsc;
+static uint64_t serial_init_tsc;
+uint64_t serial_tx_cycles;          /* time spent feeding the UART */
 static uint64_t tsc_per_us;
 
 static bool at_line_start = true;
@@ -76,8 +78,8 @@ static int line_peek_len;
 static int serial_fifo_depth = 1;
 static int serial_tx_room;
 
-static void serial_hw_putc(char c) {
-    bootlog_putc(c);           /* RAM boot log, written to /BOOTLOG.TXT */
+/* Send one byte now, waiting for room in the FIFO. */
+static void serial_uart_put(uint8_t c) {
     if (serial_tx_room <= 0) {
         while ((inb(SERIAL_PORT + 5) & 0x20) == 0)
             ;
@@ -85,6 +87,123 @@ static void serial_hw_putc(char c) {
     }
     outb(SERIAL_PORT, c);
     serial_tx_room--;
+}
+
+/* Background output. The UART takes 1.4 ms per 16 bytes, and waiting for it
+ * was most of the boot time, so printed text goes into this ring and is sent
+ * whenever the FIFO is empty: on the next print, on every timer tick
+ * (serial_tx_tick), and before the main loop also from every clock read, so
+ * code that polls a device with a timeout still gets its last lines out.
+ * The boot log has its own copy (bootlog_putc) and never waits for this.
+ * Panic, reboot and power-off call serial_set_sync(): the ring is emptied and
+ * output waits for the UART again. A full ring makes the writer wait; nothing
+ * is dropped. Build with -DSERIAL_SYNC to get the old behaviour. */
+#define TX_CAP 65536u
+static uint8_t tx_ring[TX_CAP];
+static volatile uint32_t tx_r, tx_w;    /* free-running; used = w - r */
+static uint64_t tx_next_tsc;            /* the FIFO cannot be empty before */
+static volatile bool tx_sync = true;    /* until the first boot stage */
+volatile bool serial_tx_early = true;   /* until the main loop runs */
+
+static void tx_drain_all(void) {
+    while (tx_r != tx_w)
+        serial_uart_put(tx_ring[tx_r++ % TX_CAP]);
+}
+
+/* Fill the FIFO if it is empty. Never waits. */
+static void tx_service(void) {
+    if (tx_r == tx_w)
+        return;
+    if (serial_tx_room <= 0) {
+        uint64_t now = serial_rdtsc();
+        if (now < tx_next_tsc || (inb(SERIAL_PORT + 5) & 0x20) == 0)
+            return;
+        serial_tx_room = serial_fifo_depth;
+        tx_next_tsc = now + (uint64_t)serial_fifo_depth * 70u *
+                      (tsc_per_us ? tsc_per_us : TSC_PER_US_DEFAULT);
+    }
+    while (serial_tx_room > 0 && tx_r != tx_w) {
+        outb(SERIAL_PORT, tx_ring[tx_r++ % TX_CAP]);
+        serial_tx_room--;
+    }
+}
+
+void serial_tx_tick(void) {
+    if (tx_r == tx_w)
+        return;
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+    if (!__sync_lock_test_and_set(&serial_out_lock.lock, 1)) {
+        uint64_t t0 = serial_rdtsc();
+        tx_service();
+        serial_tx_cycles += serial_rdtsc() - t0;
+        __sync_lock_release(&serial_out_lock.lock);
+    }
+    if (fl & 0x200)
+        __asm__ volatile("sti" ::: "memory");
+}
+
+/* Panic path: the code that crashed may hold the lock. Wait a moment for
+ * another CPU to finish, then send what is queued no matter what. */
+void serial_panic_drain(void) {
+    if (!serial_enabled)
+        return;
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+    bool got = false;
+    for (int i = 0; i < 1000000 && !got; i++) {
+        got = !__sync_lock_test_and_set(&serial_out_lock.lock, 1);
+        if (!got) __asm__ volatile("pause");
+    }
+    for (uint32_t n = 0; n < TX_CAP && tx_r != tx_w; n++) {
+        for (int i = 0; i < 100000 && !(inb(SERIAL_PORT + 5) & 0x20); i++) { }
+        for (int k = 0; k < serial_fifo_depth && tx_r != tx_w; k++)
+            outb(SERIAL_PORT, tx_ring[tx_r++ % TX_CAP]);
+    }
+    serial_tx_room = 0;
+    if (got) __sync_lock_release(&serial_out_lock.lock);
+    if (fl & 0x200)
+        __asm__ volatile("sti" ::: "memory");
+}
+
+void serial_set_background(void) {
+#ifndef SERIAL_SYNC
+    tx_sync = false;
+#endif
+}
+
+void serial_set_sync(void) {
+    tx_sync = true;
+    serial_panic_drain();
+}
+
+static void serial_hw_putc(char c) {
+    bootlog_putc(c);           /* RAM boot log, written to /BOOTLOG.TXT */
+    uint64_t t0 = serial_rdtsc();
+    if (tx_sync) {
+        tx_drain_all();
+        serial_uart_put((uint8_t)c);
+    } else {
+        if (tx_w - tx_r >= TX_CAP)
+            serial_uart_put(tx_ring[tx_r++ % TX_CAP]);
+        tx_ring[tx_w % TX_CAP] = (uint8_t)c;
+        tx_w++;
+        tx_service();
+    }
+    serial_tx_cycles += serial_rdtsc() - t0;
+}
+
+uint64_t serial_boot_tsc_get(void) { return serial_init_tsc; }
+uint64_t serial_tsc_per_us(void) { return tsc_per_us ? tsc_per_us : TSC_PER_US_DEFAULT; }
+
+/* Profiler dump: bytes straight to the UART, not into the boot log. */
+void serial_raw_write(const char *buf, uint32_t len) {
+    if (!serial_enabled) return;
+    uint64_t fl = serial_lock_irq();
+    tx_drain_all();
+    for (uint32_t i = 0; i < len; i++)
+        serial_uart_put((uint8_t)buf[i]);
+    serial_unlock_irq(fl);
 }
 
 static void serial_hw_put_u64_padded(uint64_t val, int min_width) {
@@ -247,7 +366,7 @@ void serial_time_calibrate_via_hpet(void) {
 }
 
 void serial_init(void) {
-    serial_boot_tsc = serial_rdtsc();
+    serial_boot_tsc = serial_init_tsc = serial_rdtsc();
 
     if (!serial_enabled)
         return;

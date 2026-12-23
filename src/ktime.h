@@ -25,8 +25,10 @@ void ktime_busywait_ms(uint64_t ms);
 
 void ktime_yield_until(uint64_t deadline_ms);
 
-/* Sleep until the next 1/hz slot. Uses the PM timer / TSC when HPET is absent
- * (HLT does not pace Hyper-V's ACPI PM-timer fallback). */
+/* Sleep in a syscall until dl_us (ktime_now_us clock); other threads run. */
+void ktime_sleep_until_us(uint64_t dl_us);
+
+/* Sleep until the calling thread's next 1/hz slot (fixed grid). */
 void ktime_pace_hz(uint32_t hz);
 
 #endif /* KTIME_H */

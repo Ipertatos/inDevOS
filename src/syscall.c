@@ -52,6 +52,11 @@ extern void syscall_entry(void);
 // MSR addresses for SYSCALL/SYSRET infrastructure
 #define MSR_EFER            0xC0000080  // Extended Feature Enable Register
 #define MSR_STAR            0xC0000081  // Segment selectors for syscall/sysret
+/* SYSRET base 0x10 with RPL 3, SYSCALL base 0x08. The RPL matters on AMD:
+ * SYSRET there loads SS = base + 8 as it is, while Intel (and QEMU without
+ * KVM) force RPL 3. With base 0x10 a program ran with SS=0x18 after a system
+ * call, and the next interrupt's iretq back to it was a #GP(0x18) panic. */
+#define STAR_SELECTORS      0x00130008u
 #define MSR_LSTAR           0xC0000082  // Long-mode syscall entry RIP
 #define MSR_SFMASK          0xC0000084  // RFLAGS bits to clear on syscall entry
 #define MSR_GS_BASE         0xC0000101  // User-visible GS base
@@ -190,7 +195,7 @@ void syscall_init(void) {
      *   syscall: M=0x08  → kernel CS=0x08, kernel SS=0x10
      *   sysret:  N=0x10  → user CS=0x20|3=0x23, user SS=0x18|3=0x1B
      */
-    cpu_set_msr(MSR_STAR, 0, 0x00100008);
+    cpu_set_msr(MSR_STAR, 0, STAR_SELECTORS);
 
     // LSTAR = entry point for 64-bit SYSCALL instruction
     uint64_t lstar = (uint64_t)syscall_entry;
@@ -220,7 +225,7 @@ void syscall_enable_cpu(uint32_t cpu_id) {
     cpu_get_msr(MSR_EFER, &efer_lo, &efer_hi);
     efer_lo |= EFER_SCE;
     cpu_set_msr(MSR_EFER, efer_lo, efer_hi);
-    cpu_set_msr(MSR_STAR, 0, 0x00100008);
+    cpu_set_msr(MSR_STAR, 0, STAR_SELECTORS);
     uint64_t lstar = (uint64_t)syscall_entry;
     cpu_set_msr(MSR_LSTAR, (uint32_t)(lstar & 0xFFFFFFFF), (uint32_t)(lstar >> 32));
     cpu_set_msr(MSR_SFMASK, (1u << 8) | (1u << 9) | (1u << 10) | (1u << 18), 0);

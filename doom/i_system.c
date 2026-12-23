@@ -65,17 +65,18 @@ byte* I_ZoneBase(int* size)
 // I_GetTime
 // returns time in 1/70th second tics (DOOM's 35Hz tick rate = 2 tics per frame)
 //
+static uint64_t i_basetime = 0;
+
 int I_GetTime(void)
 {
-    static uint64_t basetime = 0;
     uint64_t ticks = get_ticks();  // Get system ticks (usually in ms)
     
-    if (!basetime)
-        basetime = ticks;
+    if (!i_basetime)
+        i_basetime = ticks;
     
     // Convert to DOOM tics (70 tics per second = ~14.3ms per tic)
     // If get_ticks() returns milliseconds, divide by 14.2857 (~1000/70)
-    int newtics = (int)((ticks - basetime) * TICRATE / 1000);
+    int newtics = (int)((ticks - i_basetime) * TICRATE / 1000);
     return newtics;
 }
 
@@ -109,6 +110,17 @@ void I_WaitVBL(int count)
 {
     // Wait for vertical blank - approximately 1/70th second per count
     hpet_sleep_counter(count * 14);  // ~14ms per tic
+}
+
+/* Sleep until I_GetTime() reaches the next tic. This is what paces the game:
+ * one frame per tic, evenly spaced. */
+void I_WaitTic(void)
+{
+    uint64_t now = get_ticks() - i_basetime;
+    uint64_t tic = now * TICRATE / 1000 + 1;
+    uint64_t at = (tic * 1000 + TICRATE - 1) / TICRATE;
+    if (at > now)
+        hpet_sleep_counter(at - now);
 }
 
 void I_BeginRead(void)

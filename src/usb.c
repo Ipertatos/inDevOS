@@ -652,7 +652,7 @@ char usb_keyboard_get_char() {
 // Integrate USB keyboard with the system
 void usb_keyboard_integrate_with_system() {
     static uint64_t last_poll_time = 0;
-    uint64_t current_time = hpet_get_ticks();
+    uint64_t current_time = hpet_get_ticks_fast();
     
     // Rate limit polling to every 5ms (200Hz) to reduce spam but maintain responsiveness
     if (current_time - last_poll_time < 5000) {

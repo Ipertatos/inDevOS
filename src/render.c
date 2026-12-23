@@ -376,7 +376,7 @@ void r_blit_premul(r_target_t *t, int dx, int dy,
     if (x0 >= x1 || y0 >= y1) return;
     for (int row = y0; row < y1; row++) {
         const uint32_t *s = src + (uint32_t)row * (uint32_t)spitch;
-        uint32_t *d = t->pixels + (uint32_t)(dy + row) * (uint32_t)t->pitch + (uint32_t)dx;
+        uint32_t *d = t->pixels + (uint32_t)(dy + row) * (uint32_t)t->pitch + dx;   /* dx is negative off the left edge */
         int col = x0;
         while (col < x1) {
             uint32_t a = s[col] >> 24;
@@ -415,7 +415,7 @@ void r_blit_keyed(r_target_t *t, int dx, int dy,
     if (x0 >= x1 || y0 >= y1) return;
     for (int row = y0; row < y1; row++) {
         const uint32_t *s = src + (uint32_t)row * (uint32_t)spitch;
-        uint32_t *d = t->pixels + (uint32_t)(dy + row) * (uint32_t)t->pitch + (uint32_t)dx;
+        uint32_t *d = t->pixels + (uint32_t)(dy + row) * (uint32_t)t->pitch + dx;   /* dx is negative off the left edge */
         int col = x0;
         while (col < x1) {
             if ((s[col] & 0xFF000000u) == 0) { col++; continue; }

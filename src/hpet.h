@@ -22,6 +22,11 @@ void hpet_sleep(uint64_t ms);
 void hpet_sleep_counter(uint64_t ms);
 void hpet_one_shot(uint64_t ms);
 void hpet_set_periodic(uint64_t ms);
+/* Milliseconds from the TSC, corrected by the HPET every 2 ms. For the main
+ * loop, which reads the time several times per pass; thread context only. It
+ * can differ from hpet_get_ticks() by a fraction of a ms, so do not subtract
+ * one from the other without checking the sign. */
+uint64_t hpet_get_ticks_fast(void);
 uint64_t hpet_get_ticks();
 /* Microseconds since boot from the raw HPET main counter (finest resolution). */
 uint64_t hpet_get_time_us(void);

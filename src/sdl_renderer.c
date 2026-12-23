@@ -1,6 +1,7 @@
 #include "../include/SDL.h"
 #include "../include/sdl_kernel_log.h"
 #include "profiler.h"
+#include "proftrace.h"
 #include "render.h"
 #include "ktime.h"
 #include "mem.h"
@@ -153,7 +154,9 @@ void SDL_RenderPresent(SDL_Renderer* renderer) {
 
     profiler_on_frame_present((uint64_t)(uintptr_t)(void *)renderer->window);
     profiler_on_sdl_present(renderer->window);
+    uint64_t pt0 = pt_begin();
     SDL_UpdateWindowSurface(renderer->window);
+    pt_end(PT_SPAN_SDL_PRESENT, pt0);
     /* Steady cap. On the ACPI PM timer this busy-waits; it does not use HPET or HLT. */
     ktime_pace_hz(35);
 }

@@ -368,6 +368,12 @@ void hpet_init(){
     current_interval_ms = 0;
     
     // Don't set up periodic timer during init - let user decide
+    /* But let the counter run (without the timer 0 interrupt). It stood still
+     * until hpet_set_periodic(), after the drivers had started, so none of
+     * their timeouts ever passed: an empty CD drive hung the boot, and each
+     * empty SATA port waited for its loop limit. */
+    *timer_cfg &= ~(1ull << 2);
+    hpet_enable();
     clk_src = CLK_HPET;
     serial_puts("hpet: initialization complete\n");
 }
@@ -469,8 +475,10 @@ void hpet_sleep(uint64_t ms){
     if (ms == 0) return;
     uint64_t ticks_needed = (hpet_freq / 1000) * ms;
     uint64_t start = *hpet_main_cnt;
-    while ((*hpet_main_cnt - start) < ticks_needed)
+    while ((*hpet_main_cnt - start) < ticks_needed) {
+        if (serial_tx_early) serial_tx_tick();
         __asm__ volatile ("pause");
+    }
 }
 
 void hpet_sleep_counter(uint64_t ms){
@@ -504,6 +512,7 @@ void hpet_sleep_counter(uint64_t ms){
 }
 
 uint64_t hpet_get_ticks(){
+    if (serial_tx_early) serial_tx_tick();
     if (clk_src != CLK_HPET || !hpet_main_cnt || !hpet_freq) return fallback_ms();
     /* Read the hardware main counter directly.  This works even when the
      * periodic interrupt stops firing (common after SMP init races).
@@ -683,4 +692,15 @@ void hpet_isr()
      *
      * So: just increment the tick counters and return.  The LAPIC timer
      * serves as a backup heartbeat if HPET periodic mode is broken.     */
+}
+
+uint64_t hpet_get_ticks_fast(void) {
+    /* No preemption while it may write a new anchor: a program that then ran
+     * on this CPU and asked for the time would wait for it forever. */
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+    uint64_t us = hpet_get_time_us_fast();
+    if (fl & 0x200)
+        __asm__ volatile("sti" ::: "memory");
+    return us / 1000u;
 }

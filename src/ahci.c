@@ -390,8 +390,11 @@ static int ahci_identify_once(uint8_t port) {
 }
 
 static int ahci_atapi_capacity(uint8_t port); /* defined below */
+static int ahci_atapi_wait_disc(uint8_t port);
 
 static int ahci_identify_drive(uint8_t port) {
+    if (ahci_port_atapi[port] && ahci_atapi_wait_disc(port) != 0)
+        return -1;
     for (int attempt = 0; attempt < 3; attempt++) {
         if (attempt) {
             printf("AHCI: Port %d IDENTIFY retry %d (COMRESET)\n", port, attempt);
@@ -460,6 +463,8 @@ void ahci_handle_interrupt(void) {
  */
 static int ahci_wait_completion(uint8_t port, int timeout_ms) {
     uint64_t deadline = ktime_deadline_ms((uint64_t)timeout_ms);
+    /* As everywhere in this file: do not rely on the clock alone. */
+    uint64_t cap = AHCI_SPIN_CAP(timeout_ms);
 
     for (;;) {
         /* Reading PxCI back as 0 means the command has left the queue.  The
@@ -477,7 +482,14 @@ static int ahci_wait_completion(uint8_t port, int timeout_ms) {
             return 0;
         }
 
-        if (ktime_expired(deadline)) {
+        /* A failed command stays in PxCI: the port stops and raises TFES. */
+        if (ahci_port_error[port] ||
+            (ahci_read_port_reg32(port, AHCI_PORT_IS) & AHCI_PORT_IS_TFES)) {
+            ahci_port_error[port] = 0;
+            return -1;
+        }
+
+        if (ktime_expired(deadline) || !cap--) {
             break;
         }
 
@@ -602,7 +614,8 @@ void ahci_init(void) {
         }
 
         if (ahci_identify_drive(port) != 0) {
-            printf("AHCI: IDENTIFY failed on port %d – skipping\n", port);
+            if (!ahci_port_atapi[port])
+                printf("AHCI: IDENTIFY failed on port %d – skipping\n", port);
             continue;
         }
 
@@ -778,9 +791,51 @@ static int ahci_atapi_packet(uint8_t port, const uint8_t cdb[12],
     ahci_port_error[port] = 0;
     ahci_write_port_reg32(port, AHCI_PORT_IS, 0xFFFFFFFF);
     ahci_write_port_reg32(port, AHCI_PORT_CI, 1);
-    if (ahci_wait_completion(port, 5000) != 0)
+    if (ahci_wait_completion(port, 5000) != 0) {
+        /* Restart the port, or the failed command blocks all later ones. */
+        ahci_port_stop(port);
+        ahci_write_port_reg32(port, AHCI_PORT_SERR, 0xFFFFFFFF);
+        ahci_write_port_reg32(port, AHCI_PORT_IS, 0xFFFFFFFF);
+        ahci_port_start(port);
+        ahci_port_error[port] = 0;
         return -1;
+    }
     return 0;
+}
+
+/* -1: the drive says it is empty. 0: it has a disc, or gave no clear answer
+ * (then the caller tries as before). A drive answers its first command after
+ * a reset with "unit attention", and needs a few seconds to spin a disc up. */
+static int ahci_atapi_wait_disc(uint8_t port) {
+    uint8_t cdb[12];
+    uint8_t *raw = kalloc(512);
+    if (!raw) return 0;
+    int ret = 0;
+    for (int i = 0; i < 40; i++) {
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x25;                  /* READ CAPACITY(10) */
+        if (ahci_atapi_packet(port, cdb, raw, 8) == 0) break;
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x03;                  /* REQUEST SENSE */
+        cdb[4] = 18;
+        memset(raw, 0, 512);
+        if (ahci_atapi_packet(port, cdb, raw, 18) != 0) break;
+        uint8_t key = raw[2] & 0x0F, asc = raw[12];
+        if (asc == 0x3A) {
+            printf("AHCI: Port %d: no disc in the drive\n", port);
+            ret = -1;
+            break;
+        }
+        if (key == 6) continue;         /* unit attention: ask again */
+        if (key == 2 && asc == 0x04) {  /* becoming ready */
+            for (int t = 0; t < 250; t++) ahci_delay_ms(1);
+            continue;
+        }
+        printf("AHCI: Port %d: CD drive error (sense %x/%x)\n", port, key, asc);
+        break;
+    }
+    kfree(raw);
+    return ret;
 }
 
 static int ahci_atapi_capacity(uint8_t port) {
