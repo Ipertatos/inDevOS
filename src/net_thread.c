@@ -3,6 +3,7 @@
 #include "net_arp.h"
 #include "net_ethernet.h"
 #include "net_ip.h"
+#include "net_dhcp.h"
 #include "hpet.h"
 #include "serial.h"
 #include "utils.h"
@@ -73,6 +74,8 @@ int net_rx_service(void) {
         arp_cleanup_expired();
         last_arp_cleanup = now;
     }
+
+    dhcp_auto_poll();
 
     return processed;
 }

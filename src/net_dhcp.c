@@ -322,7 +322,41 @@ static int dhcp_send_request(uint32_t xid, const dhcp_offer_t *offer) {
     return udp_send(bcast_ip, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, pkt, i);
 }
 
+/* Take the configuration of the ACK in g_dhcp.offer and note the lease. */
+static void dhcp_apply_lease(void) {
+    // Apply configuration from ACK.
+    net_set_ip_address(g_dhcp.offer.yiaddr);
+    net_set_subnet_mask(g_dhcp.offer.subnet_mask);
+    net_set_gateway(g_dhcp.offer.router);
+    net_set_dns_server(g_dhcp.offer.dns);
+
+    // Store lease information for renewal
+    g_lease.active = 1;
+    memcpy(g_lease.server_ip, g_dhcp.offer.server_id, 4);
+    memcpy(g_lease.our_ip, g_dhcp.offer.yiaddr, 4);
+    g_lease.lease_time_s = g_dhcp.offer.lease_time_s;
+    g_lease.lease_start_ms = (uint64_t)hpet_get_ticks();
+
+    // Set T1 and T2 (RFC 2131: T1 = lease/2, T2 = 7/8 * lease)
+    if (g_dhcp.offer.t1_renew_s > 0) {
+        g_lease.t1_s = g_dhcp.offer.t1_renew_s;
+    } else {
+        g_lease.t1_s = g_lease.lease_time_s / 2;
+    }
+    if (g_dhcp.offer.t2_rebind_s > 0) {
+        g_lease.t2_s = g_dhcp.offer.t2_rebind_s;
+    } else {
+        g_lease.t2_s = (g_lease.lease_time_s * 7) / 8;
+    }
+}
+
+static int da_state;    /* background client, below; 0 = idle */
+
 void dhcp_start(void) {
+    if (da_state) {
+        printf("DHCP: a request is already running in the background\n");
+        return;
+    }
     printf("DHCP: Starting client\n");
     __asm__ volatile ("sti");
 
@@ -443,36 +477,13 @@ void dhcp_start(void) {
         return;
     }
 
-    // Apply configuration from ACK.
-    net_set_ip_address(g_dhcp.offer.yiaddr);
-    net_set_subnet_mask(g_dhcp.offer.subnet_mask);
-    net_set_gateway(g_dhcp.offer.router);
-    net_set_dns_server(g_dhcp.offer.dns);
+    dhcp_apply_lease();
 
     printf("DHCP: Configured IP %d.%d.%d.%d mask %d.%d.%d.%d gw %d.%d.%d.%d dns %d.%d.%d.%d\n",
            g_dhcp.offer.yiaddr[0], g_dhcp.offer.yiaddr[1], g_dhcp.offer.yiaddr[2], g_dhcp.offer.yiaddr[3],
            g_dhcp.offer.subnet_mask[0], g_dhcp.offer.subnet_mask[1], g_dhcp.offer.subnet_mask[2], g_dhcp.offer.subnet_mask[3],
            g_dhcp.offer.router[0], g_dhcp.offer.router[1], g_dhcp.offer.router[2], g_dhcp.offer.router[3],
            g_dhcp.offer.dns[0], g_dhcp.offer.dns[1], g_dhcp.offer.dns[2], g_dhcp.offer.dns[3]);
-
-    // Store lease information for renewal
-    g_lease.active = 1;
-    memcpy(g_lease.server_ip, g_dhcp.offer.server_id, 4);
-    memcpy(g_lease.our_ip, g_dhcp.offer.yiaddr, 4);
-    g_lease.lease_time_s = g_dhcp.offer.lease_time_s;
-    g_lease.lease_start_ms = (uint64_t)hpet_get_ticks();
-
-    // Set T1 and T2 (RFC 2131: T1 = lease/2, T2 = 7/8 * lease)
-    if (g_dhcp.offer.t1_renew_s > 0) {
-        g_lease.t1_s = g_dhcp.offer.t1_renew_s;
-    } else {
-        g_lease.t1_s = g_lease.lease_time_s / 2;
-    }
-    if (g_dhcp.offer.t2_rebind_s > 0) {
-        g_lease.t2_s = g_dhcp.offer.t2_rebind_s;
-    } else {
-        g_lease.t2_s = (g_lease.lease_time_s * 7) / 8;
-    }
 
     printf("DHCP: Lease time %u s, T1 (renew) %u s, T2 (rebind) %u s\n",
            g_lease.lease_time_s, g_lease.t1_s, g_lease.t2_s);
@@ -609,20 +620,124 @@ int dhcp_renew_check(void) {
     return 1;
 }
 
+// ---- Background client: address at boot, and /bin/dhcp ----------------------
+/* The same exchange as dhcp_start(), in small steps. net_rx_service() calls
+ * dhcp_auto_poll() on every pass of the main loop; it never waits, and replies
+ * arrive through the normal receive path. The first attempt is made when the
+ * main loop starts. Without an answer the old address comes back and it tries
+ * again after 30 s, 60 s, ... up to 5 min. It stops for good when there is a
+ * lease or when somebody sets an address by hand. */
+enum { DA_IDLE, DA_OFFER, DA_ACK };
+static volatile int da_request;         /* set by the system call */
+volatile uint32_t dhcp_auto_gen;        /* +1 for every finished attempt */
+static uint64_t da_t0, da_deadline, da_tx_at, da_tx_delay;
+static uint8_t da_old_ip[4], da_old_mask[4], da_old_gw[4], da_old_dns[4];
 
+void dhcp_auto_request(void) { da_request = 1; }
 
+static bool da_have_nic(void) {
+    uint8_t m[6] = {0};
+    net_get_mac_address(m);
+    return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0;
+}
 
+static void da_wait(int state, uint64_t now) {
+    da_state = state;
+    da_deadline = now + 10000;
+    da_tx_delay = 1000;
+    da_tx_at = now + da_tx_delay;
+}
 
+static bool da_start(uint64_t now) {
+    da_request = 0;                     /* this attempt answers it */
+    if (!da_have_nic()) return false;
+    memset(&g_dhcp, 0, sizeof(g_dhcp));
+    g_dhcp.xid = dhcp_next_xid();
+    dhcp_reset_offer(&g_dhcp.offer);
+    if (udp_register_handler(DHCP_CLIENT_PORT, dhcp_udp_handler) != 0) return false;
+    net_get_ip_address(da_old_ip);
+    net_get_subnet_mask(da_old_mask);
+    net_get_gateway(da_old_gw);
+    net_get_dns_server(da_old_dns);
+    uint8_t zero_ip[4] = {0, 0, 0, 0};
+    net_set_ip_address(zero_ip);
+    serial_printf("[dhcp] asking for an address\n");
+    (void)dhcp_send_discover(g_dhcp.xid);
+    da_t0 = now;
+    da_wait(DA_OFFER, now);
+    return true;
+}
 
+static void da_finish(bool ok, uint64_t now) {
+    udp_unregister_handler(DHCP_CLIENT_PORT);
+    if (ok) {
+        dhcp_apply_lease();
+        const uint8_t *a = g_dhcp.offer.yiaddr, *g = g_dhcp.offer.router;
+        serial_printf("[dhcp] address %d.%d.%d.%d gateway %d.%d.%d.%d after %llu ms, lease %u s\n",
+                      a[0], a[1], a[2], a[3], g[0], g[1], g[2], g[3],
+                      (unsigned long long)(now - da_t0), g_lease.lease_time_s);
+    } else {
+        uint8_t ip[4];
+        net_get_ip_address(ip);
+        if (!(ip[0] | ip[1] | ip[2] | ip[3])) {     /* not set by hand meanwhile */
+            net_set_ip_address(da_old_ip);
+            net_set_subnet_mask(da_old_mask);
+            net_set_gateway(da_old_gw);
+            net_set_dns_server(da_old_dns);
+            memcpy(ip, da_old_ip, 4);
+        }
+        serial_printf("[dhcp] no lease, keeping %d.%d.%d.%d\n",
+                      ip[0], ip[1], ip[2], ip[3]);
+    }
+    da_state = DA_IDLE;
+    dhcp_auto_gen++;
+}
 
+void dhcp_auto_poll(void) {
+    static uint64_t next, delay = 30000;
+    static net_device_t *dev;
+    static uint8_t dev_ip[4];
+    uint64_t now = hpet_get_ticks();
 
+    if (da_state == DA_IDLE) {
+        if (da_request) {
+            if (!da_start(now)) dhcp_auto_gen++;
+            return;
+        }
+        if (g_lease.active || now < next) return;
+        net_device_t *cur = net_device_get_current();
+        if (!cur || !da_have_nic()) { next = now + 1000; return; }
+        if (cur != dev) {               /* first time, or another adapter */
+            dev = cur;
+            net_get_ip_address(dev_ip);
+            delay = 30000;
+        }
+        uint8_t ip[4];
+        net_get_ip_address(ip);
+        next = now + 10000 + delay;
+        if (memcmp(ip, dev_ip, 4) != 0) return;     /* set by hand */
+        if (delay < 300000) delay *= 2;
+        (void)da_start(now);
+        return;
+    }
 
-
-
-
-
-
-
-
-
-
+    uint8_t ip[4];
+    net_get_ip_address(ip);
+    if (ip[0] | ip[1] | ip[2] | ip[3]) {        /* set by hand meanwhile: keep it */
+        da_finish(false, now);
+        return;
+    }
+    if (da_state == DA_OFFER && g_dhcp.got_offer) {
+        (void)dhcp_send_request(g_dhcp.xid, &g_dhcp.offer);
+        da_wait(DA_ACK, now);
+    } else if (da_state == DA_ACK && g_dhcp.got_ack) {
+        da_finish(true, now);
+    } else if (now >= da_deadline) {
+        da_finish(false, now);
+    } else if (now >= da_tx_at) {
+        if (da_state == DA_OFFER) (void)dhcp_send_discover(g_dhcp.xid);
+        else (void)dhcp_send_request(g_dhcp.xid, &g_dhcp.offer);
+        if (da_tx_delay < 8000) da_tx_delay *= 2;
+        da_tx_at = now + da_tx_delay;
+    }
+}

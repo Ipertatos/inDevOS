@@ -914,6 +914,22 @@ static void handle_double_fault(registers_t* r) {
     }
 }
 
+/* Run the handler of every device on this PCI interrupt line. Lines are level
+ * triggered: if one device on it is left unanswered the interrupt fires again
+ * at once, forever. That happened with the RTL8139 and AHCI both on IRQ 10:
+ * after the first received packet CPU0 did nothing but take interrupts. */
+static void pci_irq_dispatch(uint8_t vector) {
+    extern void pcnet_handle_interrupt(void);
+    extern void rtl810x_handle_interrupt();
+    extern void ahci_handle_interrupt(void);
+    uint8_t users = ioapic_line_users(vector);
+    if (users & (1u << (43 - 43))) rtl8139_handle_interrupt();
+    if (users & (1u << (44 - 43))) e1000_handle_interrupt();
+    if (vector == 46)              rtl810x_handle_interrupt();   /* stub: only on its own vector */
+    if (users & (1u << (47 - 43))) pcnet_handle_interrupt();
+    if (users & (1u << (48 - 43))) ahci_handle_interrupt();
+}
+
 void isr_handler(registers_t* r) {
     /* Capture mode: extra sampling interrupt between two scheduler ticks. */
     if (r->int_no == 32 && pt_timer_isr(r)) {
@@ -1091,27 +1107,11 @@ void isr_handler(registers_t* r) {
     if(r->int_no == 33){
         keyboard_handler();
     }
-    if(r->int_no == 43){
-        rtl8139_handle_interrupt();
-    }
-    if(r->int_no == 44){
-        e1000_handle_interrupt();
-    }
     if(r->int_no == 45){
         mouse_handler();  // PS/2 mouse on vector 45, IRQ 12 (memory allocator now interrupt-safe)
     }
-    if(r->int_no == 46){
-        extern void rtl810x_handle_interrupt();
-        rtl810x_handle_interrupt();
-    }
-    if(r->int_no == 47){
-        extern void pcnet_handle_interrupt(void);
-        pcnet_handle_interrupt();   /* PCnet (was on 45, shared with the PS/2 mouse) */
-    }
-    if(r->int_no == 48){
-        extern void ahci_handle_interrupt(void);
-        ahci_handle_interrupt();
-    }
+    if (r->int_no >= 43 && r->int_no <= 48 && r->int_no != 45)
+        pci_irq_dispatch((uint8_t)r->int_no);
 
     /* ---- SMP IPI handlers ---- */
     if (r->int_no == 253) {

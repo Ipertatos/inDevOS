@@ -201,7 +201,26 @@ void ioapic_configure_entry(madt_ioapic_t *pIOApic, uint8_t reg, uint64_t val){
     ioapic_write(pIOApic, IOAPICREDTBL_REG(reg) + 1, (uint32_t)(val >> 32));
 }
 
+/* PCI devices can share an interrupt line, but a line has one vector: the
+ * driver that routes it last wins. Remember every PCI vector (43-48; 45 is
+ * the PS/2 mouse) that was asked for on a line, so that idt.c can run all the
+ * handlers of that line. Bit n = vector 43 + n. */
+static uint8_t pci_line_users[64];
+
+uint8_t ioapic_line_users(uint8_t vector) {
+    uint8_t bit = (uint8_t)(1u << (vector - 43));
+    for (int i = 0; i < 64; i++)
+        if (pci_line_users[i] & bit) return pci_line_users[i];
+    return bit;
+}
+
 void ioapic_redirect_irq(uint32_t lapic_id, uint8_t vector, uint8_t irq, bool status){
+    if (status && irq < 64 && vector >= 43 && vector <= 48 && vector != 45) {
+        pci_line_users[irq] |= (uint8_t)(1u << (vector - 43));
+        if (pci_line_users[irq] & (pci_line_users[irq] - 1))
+            serial_printf("I/O APIC: IRQ %u is shared, vector %u serves all its devices (mask 0x%x)\n",
+                          irq, vector, pci_line_users[irq]);
+    }
     for (int i = 0; i < 128; i++) {
         madt_iso_t* pISO = iso_list[i];
         if (pISO == NULL) {

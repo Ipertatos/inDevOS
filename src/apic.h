@@ -37,6 +37,7 @@ void apic_asleep(int ms);
 void apic_timer();
 void ioapic_configure_entry(madt_ioapic_t *pIOApic, uint8_t reg, uint64_t val);
 void ioapic_redirect_irq(uint32_t lapic_id, uint8_t vector, uint8_t irq, bool status);
+uint8_t ioapic_line_users(uint8_t vector);   /* handlers sharing this vector's line, bit n = vector 43 + n */
 madt_ioapic_t* find_gsi(int leg_pin);
 void ps2_int_init();
 void calibrate_timer(madt_t *madt);
