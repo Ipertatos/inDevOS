@@ -14,6 +14,8 @@
 #include "net_ip.h"
 #include "net_icmp.h"
 #include "apic.h"
+#include "hpet.h"
+#include "atomic.h"
 #include "string.h"
 
 e1000_device_t e1000_dev = {0};
@@ -202,6 +204,7 @@ static void e1000_setup_rx(e1000_device_t *dev) {
     // Enable receiver
     uint32_t rctl = e1000_read_reg32(dev, E1000_RCTL);
     rctl |= E1000_RCTL_EN | E1000_RCTL_SBP | E1000_RCTL_UPE | E1000_RCTL_MPE;
+    rctl |= E1000_RCTL_BAM;     // broadcasts are not covered by UPE/MPE (DHCP, ARP)
     rctl |= E1000_RCTL_BSIZE_2048 | E1000_RCTL_SECRC;
     e1000_write_reg32(dev, E1000_RCTL, rctl);
     
@@ -347,12 +350,21 @@ void e1000_init() {
         printf("E1000: Using I/O space at 0x%x\n", (uint32_t)(uintptr_t)e1000_dev.io_base);
     } else {
         // Memory space
-        e1000_dev.io_base = (uint8_t*)(uintptr_t)(bar0 & ~0xF);
+        // Through the higher half: it is in every address space.  The low
+        // address is only mapped for the kernel, so the first packet a
+        // program sent was a page fault in kernel mode.
+        e1000_dev.io_base = (uint8_t*)(uintptr_t)(bar0 & ~0xF) + vmm_higher_half_offset;
         e1000_dev.use_io = 0;
-        printf("E1000: Using memory space at 0x%lx\n", (uint64_t)e1000_dev.io_base);
+        printf("E1000: Using memory space at 0x%x\n", bar0 & ~0xF);
     }
     
     e1000_dev.pci_dev = pci_dev;
+
+    // Memory space + bus mastering. Without the bus master bit the card may
+    // not touch the descriptor rings: nothing was ever sent or received
+    // unless the firmware had left the bit on.
+    uint16_t pci_cmd = pci_device_read(pci_dev, pci_reg1_offset, 2);
+    pci_device_write(pci_dev, pci_reg1_offset, 2, pci_cmd | 0x0006);
     
     // Reset device
     e1000_reset(&e1000_dev);
@@ -403,8 +415,17 @@ void e1000_init() {
     printf("E1000: Initialization completed successfully\n");
 }
 
-// Send packet
+// Send packet (programs and the network thread send at the same time)
+static int e1000_send_locked(const uint8_t *data, uint32_t length);
 int e1000_send_packet(const uint8_t *data, uint32_t length) {
+    static spinlock_t tx_lock;
+    klock(&tx_lock);
+    int r = e1000_send_locked(data, length);
+    kunlock(&tx_lock);
+    return r;
+}
+
+static int e1000_send_locked(const uint8_t *data, uint32_t length) {
     if (!e1000_dev.initialized) {
         printf("E1000: Device not initialized\n");
         return -1;
@@ -415,9 +436,9 @@ int e1000_send_packet(const uint8_t *data, uint32_t length) {
         return -1;
     }
     
-    printf("E1000: Sending packet of %d bytes\n", length);
-    
-    // Wait for a free transmit descriptor
+    // Wait for a free transmit descriptor, but not for ever: a card that
+    // sends nothing (no link, dead) used to hang the main loop here.
+    uint64_t tx_t0 = hpet_get_ticks();
     while (e1000_dev.tx_used >= E1000_NUM_TX_DESC) {
         // Check if any descriptors are done
         for (int i = 0; i < E1000_NUM_TX_DESC; i++) {
@@ -429,6 +450,11 @@ int e1000_send_packet(const uint8_t *data, uint32_t length) {
         
         if (e1000_dev.tx_used >= E1000_NUM_TX_DESC) {
             // Still no free descriptors, wait a bit
+            if (hpet_get_ticks() - tx_t0 >= 20) {
+                static bool said;
+                if (!said) { said = true; serial_printf("E1000: transmit ring stuck, dropping packets\n"); }
+                return -1;
+            }
             for (volatile int i = 0; i < 1000; i++);
         }
     }
@@ -441,21 +467,26 @@ int e1000_send_packet(const uint8_t *data, uint32_t length) {
     e1000_dev.tx_descs[e1000_dev.tx_cur].cmd = 0x0B; // EOP | IFCS | RS (bits 0,1,3)
     e1000_dev.tx_descs[e1000_dev.tx_cur].status = 0;
     
-    printf("E1000: Descriptor %d setup - length=%d, cmd=0x%02x, addr=0x%016llx\n", 
-           e1000_dev.tx_cur, length, e1000_dev.tx_descs[e1000_dev.tx_cur].cmd, 
-           e1000_dev.tx_descs[e1000_dev.tx_cur].addr);
-    
     // Update tail pointer
     e1000_dev.tx_cur = (e1000_dev.tx_cur + 1) % E1000_NUM_TX_DESC;
     e1000_dev.tx_used++;
     e1000_write_reg32(&e1000_dev, E1000_TDT, e1000_dev.tx_cur);
     
-    printf("E1000: Packet sent successfully, new TDT=%d\n", e1000_dev.tx_cur);
     return 0; // Return 0 for success, consistent with other drivers
 }
 
-// Receive packet
+// Receive packet.  The main loop and any program waiting on a socket poll at
+// the same time: two CPUs took one descriptor and skipped the next (stuck ring).
+static int e1000_receive_locked(uint8_t *buffer, uint32_t max_length);
 int e1000_receive_packet(uint8_t *buffer, uint32_t max_length) {
+    static spinlock_t rx_lock;
+    klock(&rx_lock);
+    int r = e1000_receive_locked(buffer, max_length);
+    kunlock(&rx_lock);
+    return r;
+}
+
+static int e1000_receive_locked(uint8_t *buffer, uint32_t max_length) {
     if (!e1000_dev.initialized) {
         return -1;
     }
@@ -470,7 +501,7 @@ int e1000_receive_packet(uint8_t *buffer, uint32_t max_length) {
     
     if (length > max_length) {
         NET_RX_LOG("E1000: Received packet too large (%d bytes)\n", length);
-        return -1;
+        length = 0;         // drop it, but hand the descriptor back
     }
     
     // Copy packet data
@@ -481,7 +512,7 @@ int e1000_receive_packet(uint8_t *buffer, uint32_t max_length) {
     
     // Update tail pointer
     e1000_dev.rx_cur = (e1000_dev.rx_cur + 1) % E1000_NUM_RX_DESC;
-    e1000_write_reg32(&e1000_dev, E1000_RDT, (e1000_dev.rx_cur - 1) % E1000_NUM_RX_DESC);
+    e1000_write_reg32(&e1000_dev, E1000_RDT, (e1000_dev.rx_cur + E1000_NUM_RX_DESC - 1) % E1000_NUM_RX_DESC);
     
     return length;
 }

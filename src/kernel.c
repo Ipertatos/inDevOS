@@ -512,6 +512,9 @@ void kmain(void) {
 
         { extern void fbdev_tick(void); fbdev_tick(); }   /* /dev/fb0 scanout */
 
+        /* /etc/indevos/autostart-desktop: go straight to the desktop (once). */
+        { extern void desktop_autostart_poll(void); desktop_autostart_poll(); }
+
         if (desktop_may_paint && !app_fast_present) {
             desktop_composite_frame();
         } else if (desktop_may_paint) {

@@ -1178,6 +1178,9 @@ void isr_handler(registers_t* r) {
  * two CPUs ticking into the same counter halve the effective time slice. */
 static uint64_t preempt_counter[MAX_CPUS];
 static volatile uint8_t preempt_force[MAX_CPUS];
+/* Set when a time slice ran out inside a system call (which the timer may not
+ * switch out); sched_resched_point() then gives the CPU away. */
+static volatile uint8_t resched_wanted[MAX_CPUS];
 volatile uint32_t preempt_count_cpu[PREEMPT_MAX_CPUS];
 
 static void preemptive_schedule_force(void) {
@@ -1189,6 +1192,29 @@ static void preemptive_schedule_force(void) {
 /* Public: ask for an immediate preempt on the next timer tick (e.g. after fork). */
 void preempt_nudge(void) {
     preemptive_schedule_force();
+}
+
+/* Voluntary scheduling point inside a system call.  Only call it where the
+ * thread could also block: no lock held, nothing half-done that another CPU
+ * may see.  Does nothing unless the slice ran out in the kernel, and never
+ * switches with interrupts or preemption off, in IRQ context, or on kmain.
+ * The switch uses the same ring-0 frame path as a thread parked by
+ * thread_kwait_current(); the thread may resume on another CPU. */
+void sched_resched_point(void) {
+    uint32_t c = smp_cpu_index_fast();
+    if (c >= MAX_CPUS || !resched_wanted[c] || !global_scheduler.scheduler_running)
+        return;
+    uint64_t f = irq_save();
+    c = smp_cpu_index_fast();
+    thread_t *cur = scheduler_get_current_thread();
+    if ((f & 0x200) && c < MAX_CPUS && c < PREEMPT_MAX_CPUS && !preempt_count_cpu[c] &&
+        cur && cur->owner_process && cur->state == THREAD_RUNNING && !cur->kwait &&
+        cur != smp_get_bsp_boot_thread() && scheduler_has_ready_threads()) {
+        cur->kwait = 3;
+        __asm__ volatile("int $253" ::: "memory");   /* reschedule vector */
+        cur->kwait = 0;
+    }
+    irq_restore(f);
 }
 
 /**
@@ -1216,8 +1242,11 @@ void preemptive_schedule(registers_t *r) {
 
     per_cpu_t *me = smp_get_current_cpu();
     uint32_t cpu_idx = (me && me->cpu_id < MAX_CPUS) ? me->cpu_id : 0;
-    if (cpu_idx < PREEMPT_MAX_CPUS && preempt_count_cpu[cpu_idx])
+    if (cpu_idx < PREEMPT_MAX_CPUS && preempt_count_cpu[cpu_idx]) {
+        if (++preempt_counter[cpu_idx] >= PREEMPT_TICKS)
+            resched_wanted[cpu_idx] = 1;
         return;
+    }
     bool force = preempt_force[cpu_idx] != 0;
     preempt_force[cpu_idx] = 0;
     if (!force) {
@@ -1241,8 +1270,11 @@ void preemptive_schedule(registers_t *r) {
      * CS on a thread that owns a process). Do NOT apply this to kernel-main
      * / idle — that is how Ring-3 apps first get scheduled; blocking that
      * made spawned Doom never appear. */
-    if (cur && cur->owner_process && (r->cs & 3) == 0 && !cur->kwait)
+    if (cur && cur->owner_process && (r->cs & 3) == 0 && !cur->kwait) {
+        resched_wanted[cpu_idx] = 1;
         return;
+    }
+    resched_wanted[cpu_idx] = 0;
 
     /* Fast path: nothing in any ready queue and we're already the idle
      * thread (i.e. the kernel main loop) — nothing to switch to. */

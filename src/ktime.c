@@ -48,8 +48,10 @@ void ktime_yield_until(uint64_t deadline_ms) {
             __asm__ volatile("sti; pause" ::: "memory");
         return;
     }
-    while (!ktime_expired(deadline_ms))
+    while (!ktime_expired(deadline_ms)) {
         __asm__ volatile("sti; hlt" ::: "memory");
+        sched_resched_point();      /* pause()/sigsuspend() must not keep the CPU */
+    }
 }
 
 /* Sleep in a syscall until dl_us. A Ring-3 thread really sleeps: the CPU runs

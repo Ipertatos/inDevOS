@@ -1297,7 +1297,8 @@ void vmm_switch_address_space(uint64_t *pml4) {
  * Recursively free user-space page table structures.
  * Also releases mapped user physical pages at leaf entries.
  */
-static void vmm_free_table(uint64_t *table, int level) {
+static void vmm_free_table(uint64_t *table, int level, bool resched) {
+    extern void sched_resched_point(void);
     int limit = (level == 4) ? 256 : 512;
 
     for (int i = 0; i < limit; i++) {
@@ -1305,7 +1306,9 @@ static void vmm_free_table(uint64_t *table, int level) {
         if (level > 1) {
             vmm_free_table(
                 (uint64_t*)phys_to_virt(table[i] & PTE_ADDR_MASK),
-                level - 1);
+                level - 1, resched);
+            if (resched && level == 2)      /* every 2 MiB */
+                sched_resched_point();
         } else {
             if (!(table[i] & VMM_DEVICE))   /* fb mmap: not a PMM frame */
                 vmm_leaf_release(table[i] & PTE_ADDR_MASK);
@@ -1318,7 +1321,8 @@ void vmm_destroy_address_space(uint64_t *pml4) {
     if (!pml4 || pml4 == kernel_pml4) return;
     extern void shmf_as_destroy(uint64_t *pml4);
     shmf_as_destroy(pml4);       /* MAP_SHARED file mappings: final write-back */
-    vmm_free_table(pml4, 4);
+    extern bool process_may_resched_in_destroy(const uint64_t *pml4);
+    vmm_free_table(pml4, 4, process_may_resched_in_destroy(pml4));
 }
 
 // --------------- Page Reference Counting (COW) ----------------------------

@@ -1530,12 +1530,32 @@ static process_t *lx_proc_pid_stat(process_t *p, const char *path) {
     return NULL;
 }
 
+/* /proc/mounts, /proc/self/mounts, /proc/thread-self/mounts, /proc/<pid>/mounts
+ * (one mount namespace; only our own and our ancestors' pids are known here). */
+static bool lx_proc_mounts_path(process_t *p, const char *path) {
+    if (kstrcmp(path, "/proc/mounts") == 0 || kstrcmp(path, "/proc/self/mounts") == 0 ||
+        kstrcmp(path, "/proc/thread-self/mounts") == 0) return true;
+    if (kstrncmp(path, "/proc/", 6) != 0) return false;
+    const char *s = path + 6;
+    uint32_t pid = 0;
+    if (*s < '0' || *s > '9') return false;
+    while (*s >= '0' && *s <= '9') pid = pid * 10 + (uint32_t)(*s++ - '0');
+    if (kstrcmp(s, "/mounts") != 0) return false;
+    int depth = 0;
+    for (process_t *q = p; q && depth < 64; q = q->parent, depth++)
+        if (q->pid == pid) return true;
+    return false;
+}
+
 static bool lx_proc_text_path(process_t *p, const char *path) {
-    return kstrcmp(path, "/proc/cpuinfo") == 0 || kstrcmp(path, "/proc/meminfo") == 0 ||
+    return lx_proc_mounts_path(p, path) ||
+           kstrcmp(path, "/proc/cpuinfo") == 0 || kstrcmp(path, "/proc/meminfo") == 0 ||
            lx_proc_pid_stat(p, path) != NULL;
 }
 
 static int lx_proc_gen(process_t *p, const char *path, char *out, int cap) {
+    if (lx_proc_mounts_path(p, path))
+        return vfs_mounts_text(out, cap);
     if (kstrcmp(path, "/proc/meminfo") == 0) {
         extern uint64_t total_memory_bytes;
         uint64_t tot = total_memory_bytes >> 10, fr = (num_pages_available * (uint64_t)PAGE_SIZE) >> 10;
@@ -3586,7 +3606,8 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
                 lx_exe_alias(ap, sizeof(ap));
                 bool pseudo = !kstrcmp(path, "/proc") || !kstrncmp(path, "/proc/", 6) ||
                               !kstrcmp(path, "/sys") || !kstrncmp(path, "/sys/", 5);
-                if (!pseudo && !lx_path_kind(ap, NULL))
+                if (!pseudo && !lx_path_kind(ap, NULL) &&
+                    vfs_mount_info(ap, NULL, NULL) != (int)strlen(ap))   /* not a mount point */
                     return -ENOENT;
             }
         } else {
@@ -4008,6 +4029,7 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
             while (!sys_wait_expired_us(dl)) {
                 if (proc_signal_interrupts(p)) return -EINTR;
                 __asm__ volatile("sti; hlt" ::: "memory");
+                sched_resched_point();
             }
         }
         return 0;
@@ -4665,6 +4687,13 @@ uint64_t linux_syscall_dispatch(linux_syscall_frame_t *f) {
     long r = lx_dispatch(f);
     if (prof_t0)
         profiler_lx_syscall_done(f->nr, prof_t0);
+    /* The slice ran out in the kernel: switch now.  A program that makes one
+     * long call after another is otherwise never in ring 3 at a tick and kept
+     * the CPU for itself.  Not after fork/clone (a held newborn is released
+     * below) or sigreturn. */
+    if (f->nr != (uint64_t)LX_fork && f->nr != (uint64_t)LX_clone &&
+        f->nr != (uint64_t)LX_vfork && f->nr != (uint64_t)LX_rt_sigreturn)
+        sched_resched_point();
     if (lx_strace)
         serial_printf("lxt: pid %u nr %llu -> %ld\n", p ? p->pid : 0, (unsigned long long)f->nr, r);
 

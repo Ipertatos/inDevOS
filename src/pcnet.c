@@ -10,18 +10,30 @@
 #include "net_arp.h"
 #include "net_icmp.h"
 #include "apic.h"
+#include "atomic.h"
 
 pcnet_device_t pcnet_dev = {0};
 
 // Helper functions for register access
+// Select + access are two port cycles; the interrupt handler uses them too.
+static spinlock_t csr_lock;
 static void pcnet_write_csr(pcnet_device_t *dev, uint16_t index, uint16_t value) {
+    uint64_t f = irq_save();
+    spinlock_lock(&csr_lock);
     outw(dev->io_base + PCNET_RAP, index);
     outw(dev->io_base + PCNET_RDP, value);
+    spinlock_unlock(&csr_lock);
+    irq_restore(f);
 }
 
 static uint16_t pcnet_read_csr(pcnet_device_t *dev, uint16_t index) {
+    uint64_t f = irq_save();
+    spinlock_lock(&csr_lock);
     outw(dev->io_base + PCNET_RAP, index);
-    return inw(dev->io_base + PCNET_RDP);
+    uint16_t v = inw(dev->io_base + PCNET_RDP);
+    spinlock_unlock(&csr_lock);
+    irq_restore(f);
+    return v;
 }
 
 static void pcnet_write_bcr(pcnet_device_t *dev, uint16_t index, uint16_t value) {
@@ -101,8 +113,12 @@ static void pcnet_setup_buffers(pcnet_device_t *dev) {
     
     // Setup Initialization Block
     // Mode: Promiscuous? No.
-    // TLEN/RLEN are log2 of ring length << 4 for RLEN, << 12 for TLEN
-    dev->init_block->mode = (dev->rx_ring_size_log2 << 4) | (dev->tx_ring_size_log2 << 12);
+    // 32-bit init block: MODE in bits 0-15, RLEN (log2) in 20-23, TLEN in 28-31.
+    // They used to land in MODE instead: DRCVBC (drop broadcasts) and INTL
+    // (internal loopback) were set and both rings were one entry long, so the
+    // card never put a packet on the wire.
+    dev->init_block->mode = ((uint32_t)dev->rx_ring_size_log2 << 20) |
+                            ((uint32_t)dev->tx_ring_size_log2 << 28);
     
     // MAC address
     dev->init_block->phys_addr_lower = dev->mac_address[0] | (dev->mac_address[1] << 8) | 
@@ -214,7 +230,16 @@ void pcnet_init() {
     pcnet_dev.initialized = 1;
 }
 
+static int pcnet_send_locked(const uint8_t *data, uint32_t length);
 int pcnet_send_packet(const uint8_t *data, uint32_t length) {
+    static spinlock_t tx_lock;      // programs and the network thread both send
+    klock(&tx_lock);
+    int r = pcnet_send_locked(data, length);
+    kunlock(&tx_lock);
+    return r;
+}
+
+static int pcnet_send_locked(const uint8_t *data, uint32_t length) {
     if (!pcnet_dev.initialized) return -1;
     
     int cur = pcnet_dev.tx_cur;
@@ -245,14 +270,22 @@ int pcnet_send_packet(const uint8_t *data, uint32_t length) {
     pcnet_dev.tx_cur = (cur + 1) % (1 << pcnet_dev.tx_ring_size_log2);
     
     // Trigger transmission (TDMD in CSR0)
-    uint16_t csr0 = pcnet_read_csr(&pcnet_dev, CSR0);
-    pcnet_write_csr(&pcnet_dev, CSR0, csr0 | CSR0_TDMD);
+    // (status bits are write-1-to-clear: writing them back lost RX interrupts)
+    pcnet_write_csr(&pcnet_dev, CSR0, CSR0_TDMD | CSR0_INEA);
     
-    printf("PCnet: Packet sent (%d bytes)\n", length);
     return 0;
 }
 
+static int pcnet_receive_locked(uint8_t *buffer, uint32_t max_length);
 int pcnet_receive_packet(uint8_t *buffer, uint32_t max_length) {
+    static spinlock_t rx_lock;      // main loop and socket waits poll together
+    klock(&rx_lock);
+    int r = pcnet_receive_locked(buffer, max_length);
+    kunlock(&rx_lock);
+    return r;
+}
+
+static int pcnet_receive_locked(uint8_t *buffer, uint32_t max_length) {
     if (!pcnet_dev.initialized) return -1;
     
     int cur = pcnet_dev.rx_cur;
@@ -314,6 +347,7 @@ int pcnet_receive_packet(uint8_t *buffer, uint32_t max_length) {
     uint32_t *desc_words = (uint32_t*)&pcnet_dev.rx_ring[cur];
     uint32_t rmd2 = desc_words[2];
     uint32_t len = rmd2 & 0xFFF; // Lower 12 bits
+    if (len >= 4) len -= 4;      // MCNT counts the CRC
     
     if (len > max_length) len = max_length;
     

@@ -5,6 +5,7 @@
 #include "utils.h"
 #include "mem.h"
 #include "atomic.h"
+#include "thread.h"
 #include "../include/indevos_errno.h"
 #include "exec_cache.h"   /* exec image cache invalidation hooks */
 
@@ -219,6 +220,59 @@ static bool vfs_fs_has(vfs_filesystem_t *fs, const char *rel) {
     return fs->ops->exists && fs->ops->exists(fs, rel ? rel : "");
 }
 
+/* One mtab field: blank, tab, newline and backslash become \ooo. */
+static int mtab_field(char *out, int cap, int n, const char *s) {
+    for (; *s; s++) {
+        bool esc = *s == ' ' || *s == '\t' || *s == '\n' || *s == '\\';
+        if (n + (esc ? 4 : 1) >= cap) break;
+        if (esc) {
+            uint8_t c = (uint8_t)*s;
+            out[n++] = '\\';
+            out[n++] = (char)('0' + (c >> 6));
+            out[n++] = (char)('0' + ((c >> 3) & 7));
+            out[n++] = (char)('0' + (c & 7));
+        } else out[n++] = *s;
+    }
+    if (n < cap) out[n] = '\0';
+    return n;
+}
+
+/* "source mountpoint type options 0 0" per mounted filesystem: /, then /proc
+ * and /dev, then the rest in mount order.  Disk sources are named after the mount slot (the
+ * minor number stat() reports): there are no block device nodes to point at. */
+int vfs_mounts_text(char *out, int cap) {
+    extern int snprintf(char *buf, size_t n, const char *fmt, ...);
+    int n = 0;
+    if (cap <= 0) return 0;
+    out[0] = '\0';
+    VFS_LOCK();
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < VFS_MAX_MOUNTPOINTS; i++) {
+            vfs_filesystem_t *fs = &mount_table[i];
+            if (!fs->mounted || strEql(fs->mount_path, "/") != (pass == 0)) continue;
+            if (cap - n < 64) break;                     /* only whole lines */
+            uint32_t dev = 0, mg = 0;
+            vfs_mount_info(fs->mount_path, &dev, &mg);
+            const char *type = mg == VFS_MAGIC_MSDOS ? "vfat" : mg == VFS_MAGIC_EXFAT ? "exfat" :
+                               mg == VFS_MAGIC_EXT4 ? "ext4" :
+                               strEql(fs->mount_path, "/dev/dri") ? "devtmpfs" : "tmpfs";
+            int start = n;
+            if ((dev >> 8) == 8)
+                n += snprintf(out + n, (size_t)(cap - n), "/dev/disk%u ", (unsigned)(dev & 0xFF));
+            else
+                n += snprintf(out + n, (size_t)(cap - n), "%s ", type);
+            n = mtab_field(out, cap, n, fs->mount_path);
+            if (cap - n < 32) { n = start; out[n] = '\0'; break; }
+            n += snprintf(out + n, (size_t)(cap - n), " %s %s 0 0\n", type, vfs_fs_ro(fs) ? "ro" : "rw");
+        }
+        if (pass == 0 && cap - n >= 64)                  /* built into the syscall layer */
+            n += snprintf(out + n, (size_t)(cap - n),
+                          "proc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n");
+    }
+    VFS_UNLOCK();
+    return n;
+}
+
 /* inotify: events are queued after the operation succeeded, outside the
  * VFS lock.  Directory-ness is looked up (under the lock) only while an
  * inotify instance exists. */
@@ -289,6 +343,7 @@ int vfs_open(const char *path, uint32_t flags) {
     open_files[fd].fs        = fs;
     open_files[fd].fs_handle = handle;
     open_files[fd].flags     = flags;
+    open_files[fd].gen++;
     size_t plen = strlen(path);
     if (plen >= VFS_MAX_PATH) plen = VFS_MAX_PATH - 1;
     memmove(open_files[fd].path, path, plen);
@@ -319,9 +374,41 @@ int vfs_close(int fd) {
     return ret;
 }
 
+/* Large transfers go in pieces so one 1 MB read or write does not hold the
+ * lock (and its CPU) from start to end.  Between pieces other CPUs get a
+ * chance at the lock and the scheduler may switch.  Appends stay whole. */
+#define VFS_IO_CHUNK    (128u * 1024u)
+#define VFS_WRITE_CHUNK (512u * 1024u)     /* every write call also updates FAT and directory */
+static uint32_t vfs_fd_gen(int fd) {
+    return (fd >= 0 && fd < VFS_MAX_OPEN_FILES) ? __atomic_load_n(&open_files[fd].gen, __ATOMIC_ACQUIRE) : 0;
+}
+static void vfs_io_breather(void) {
+    for (int i = 0; i < 64; i++)
+        __asm__ volatile("pause");
+    sched_resched_point();
+}
+
+static int vfs_read_piece(int fd, void *buffer, uint32_t size, const uint32_t *gen);
 int vfs_read(int fd, void *buffer, uint32_t size) {
+    if (size <= VFS_IO_CHUNK)
+        return vfs_read_piece(fd, buffer, size, NULL);
+    uint32_t gen = vfs_fd_gen(fd), done = 0;
+    while (done < size) {
+        uint32_t n = size - done;
+        if (n > VFS_IO_CHUNK) n = VFS_IO_CHUNK;
+        int r = vfs_read_piece(fd, (uint8_t *)buffer + done, n, &gen);
+        if (r < 0) return done ? (int)done : r;
+        done += (uint32_t)r;
+        if ((uint32_t)r < n) break;
+        if (done < size) vfs_io_breather();
+    }
+    return (int)done;
+}
+
+static int vfs_read_piece(int fd, void *buffer, uint32_t size, const uint32_t *gen) {
     VFS_LOCK();
     if (fd < 0 || fd >= VFS_MAX_OPEN_FILES || !open_files[fd].in_use) { VFS_UNLOCK(); return -EBADF; }
+    if (gen && open_files[fd].gen != *gen) { VFS_UNLOCK(); return -EBADF; }
 
     vfs_file_t *vf = &open_files[fd];
     if (!vf->fs || !vf->fs->ops || !vf->fs->ops->read) { VFS_UNLOCK(); return -EINVAL; }
@@ -333,9 +420,28 @@ int vfs_read(int fd, void *buffer, uint32_t size) {
     return ret;
 }
 
+static int vfs_write_piece(int fd, const void *buffer, uint32_t size, const uint32_t *gen);
 int vfs_write(int fd, const void *buffer, uint32_t size) {
+    if (size <= VFS_WRITE_CHUNK || fd < 0 || fd >= VFS_MAX_OPEN_FILES ||
+        (open_files[fd].flags & VFS_O_APPEND))
+        return vfs_write_piece(fd, buffer, size, NULL);
+    uint32_t gen = vfs_fd_gen(fd), done = 0;
+    while (done < size) {
+        uint32_t n = size - done;
+        if (n > VFS_WRITE_CHUNK) n = VFS_WRITE_CHUNK;
+        int r = vfs_write_piece(fd, (const uint8_t *)buffer + done, n, &gen);
+        if (r < 0) return done ? (int)done : r;
+        done += (uint32_t)r;
+        if ((uint32_t)r < n) break;
+        if (done < size) vfs_io_breather();
+    }
+    return (int)done;
+}
+
+static int vfs_write_piece(int fd, const void *buffer, uint32_t size, const uint32_t *gen) {
     VFS_LOCK();
     if (fd < 0 || fd >= VFS_MAX_OPEN_FILES || !open_files[fd].in_use) { VFS_UNLOCK(); return -EBADF; }
+    if (gen && open_files[fd].gen != *gen) { VFS_UNLOCK(); return -EBADF; }
 
     vfs_file_t *vf = &open_files[fd];
     if (!(vf->flags & VFS_O_WRITE)) { VFS_UNLOCK(); return -EBADF; }  // not opened for writing

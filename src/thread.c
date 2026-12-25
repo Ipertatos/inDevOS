@@ -754,6 +754,7 @@ static bool other_cpu_idle(void) {
     return false;
 }
 
+#define KMAIN_MAX_WAIT_MS 8
 thread_t* scheduler_pick_preempt_thread(void) {
     uint64_t flags = irq_save();
     spinlock_lock(&global_scheduler.scheduler_lock);
@@ -762,7 +763,18 @@ thread_t* scheduler_pick_preempt_thread(void) {
     per_cpu_t *local = me ? me : &cpu_data[0];
     uint32_t my_id = local->cpu_id;
 
-    thread_t *picked = _pick_from_cpu(local, true, false, false);
+    /* Programs come before kernel threads, so two programs queued on CPU0
+     * could swap places without the desktop loop ever running.  It goes first
+     * once it has waited KMAIN_MAX_WAIT_MS. */
+    thread_t *picked = NULL;
+    if (my_id == 0) {
+        extern volatile uint64_t kmain_hb_ms;      /* last main-loop pass */
+        uint64_t hb = kmain_hb_ms;
+        if (hb && hpet_get_ticks_fast() >= hb + KMAIN_MAX_WAIT_MS)
+            picked = _pick_from_cpu(local, false, true, true);
+    }
+    if (!picked)
+        picked = _pick_from_cpu(local, true, false, false);
     if (!picked)
         picked = _pick_from_cpu(local, false, true, my_id == 0);
     /* CPU0 runs the desktop. It takes programs from other CPUs only when no

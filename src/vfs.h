@@ -152,6 +152,7 @@ typedef struct vfs_file {
     vfs_filesystem_t *fs;           // which filesystem owns this file
     void             *fs_handle;    // filesystem-private handle (cookie)
     uint32_t          flags;        // open flags
+    uint32_t          gen;          // changes on every open (slot reuse check)
     char              path[VFS_MAX_PATH];
 } vfs_file_t;
 
@@ -237,6 +238,8 @@ vfs_filesystem_t* vfs_find_mount(const char *path, const char **rel_path_out);
  * statfs f_type of the filesystem.  Returns the length of the matched mount
  * path (1 for "/"), or -ENOENT when no mount covers @path. */
 int vfs_mount_info(const char *path, uint32_t *dev, uint32_t *magic);
+/* The mount table as /proc/mounts text. Returns the length (without NUL). */
+int vfs_mounts_text(char *out, int cap);
 
 // Check if any filesystem is mounted at "/" (or any mount exists)
 int vfs_has_root_mount(void);

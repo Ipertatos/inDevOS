@@ -1987,6 +1987,30 @@ static process_t *mm_syscall_owner(process_t *proc) {
  * install two different page tables for one slot (lost mappings). */
 static spinlock_t user_mm_lock;
 
+/* Long mmap/munmap/mprotect calls work in 2 MiB steps and let go of the lock
+ * between them: other CPUs waiting for it get in, and the scheduler may switch
+ * (256 MiB used to run start to end with preemption off).  Page tables are
+ * consistent at every step; callers keep no table pointer across this. */
+#define USER_MM_STEP_PAGES 512u
+static void user_mm_breather(void) {
+    kunlock(&user_mm_lock);
+    for (int i = 0; i < 64; i++)
+        __asm__ volatile("pause");
+    sched_resched_point();
+    klock(&user_mm_lock);
+}
+/* vmm_unmap_range_release_in() in steps; user_mm_lock held. */
+static void user_unmap_range(uint64_t *pml4, uint64_t va, uint64_t pages) {
+    while (pages) {
+        uint64_t n = USER_MM_STEP_PAGES - ((va / PAGE_SIZE) & (USER_MM_STEP_PAGES - 1));
+        if (n > pages) n = pages;
+        vmm_unmap_range_release_in(pml4, va, n);
+        va += n * PAGE_SIZE;
+        pages -= n;
+        if (pages) user_mm_breather();
+    }
+}
+
 static process_t *mm_leader_of(process_t *p) {
     process_t *l = p ? p->mm_leader : NULL;
     if (l && l != p && l->pid != 0 && l->pml4 && l->pml4 == p->pml4)
@@ -2136,6 +2160,8 @@ static void *sys_mmap_impl(process_t *proc, void *addr, size_t length, int prot,
     }
 
     size_t pages = (length + PAGE_SIZE - 1) / PAGE_SIZE;
+    /* Stays valid while the lock is dropped: the calling thread shares it. */
+    uint64_t *const pml4 = proc->pml4;
     uint64_t v0;
     if (addr && (flags & MAP_FIXED)) {
         v0 = (uint64_t)addr & ~(uint64_t)(PAGE_SIZE - 1);
@@ -2145,8 +2171,8 @@ static void *sys_mmap_impl(process_t *proc, void *addr, size_t length, int prot,
          * frames first (vmm_map_page_in would just overwrite the PTEs and
          * leak them). */
         extern void shmf_range(uint64_t *pml4, uint64_t va, uint64_t len, bool unmap);
-        shmf_range(proc->pml4, v0, pages * PAGE_SIZE, true);
-        vmm_unmap_range_release_in(proc->pml4, v0, pages);
+        shmf_range(pml4, v0, pages * PAGE_SIZE, true);
+        user_unmap_range(pml4, v0, pages);
     } else {
         if (proc->mmap_anon_next == 0)
             proc->mmap_anon_next = 0x20000000ULL;
@@ -2166,22 +2192,24 @@ static void *sys_mmap_impl(process_t *proc, void *addr, size_t length, int prot,
 
     for (size_t p = 0; p < pages; p++) {
         uint64_t va = v0 + p * PAGE_SIZE;
+        if (p && !(p & (USER_MM_STEP_PAGES - 1)))
+            user_mm_breather();
         uint64_t frame = vmm_alloc_frame();
         if (!frame) {
             /* Undo the pages already mapped by this call. */
-            vmm_unmap_range_release_in(proc->pml4, v0, p);
+            user_unmap_range(pml4, v0, p);
             return MMAP_ERR(ENOMEM);
         }
         memset(phys_to_virt(frame), 0, PAGE_SIZE);
-        if (vmm_map_page_in(proc->pml4, va, frame, pte_flags) != 0) {
+        if (vmm_map_page_in(pml4, va, frame, pte_flags) != 0) {
             vmm_free_frame(frame);
-            vmm_unmap_range_release_in(proc->pml4, v0, p);
+            user_unmap_range(pml4, v0, p);
             return MMAP_ERR(ENOMEM);
         }
     }
 
     if (mmap_region_prepend(proc, v0, pages * PAGE_SIZE) != 0) {
-        vmm_unmap_range_release_in(proc->pml4, v0, pages);
+        user_unmap_range(pml4, v0, pages);
         return MMAP_ERR(ENOMEM);
     }
 
@@ -2256,8 +2284,11 @@ static int sys_mprotect_impl(process_t *proc, void *addr, size_t length, int pro
     if (!is_user_address(start) || !is_user_address(end - 1))
         return -ENOMEM;
 
+    uint64_t *const pml4 = proc->pml4;
     for (uint64_t va = start; va < end; va += PAGE_SIZE) {
-        uint64_t *pte = vmm_get_pte_in(proc->pml4, va);
+        if (va != start && !((va / PAGE_SIZE) & (USER_MM_STEP_PAGES - 1)))
+            user_mm_breather();
+        uint64_t *pte = vmm_get_pte_in(pml4, va);
         if (!pte || !(*pte & VMM_PRESENT))
             continue; /* demand-paged later with updated brk/mmap window */
         uint64_t phys = *pte & PTE_ADDR_MASK;
@@ -2316,8 +2347,9 @@ static int sys_munmap_impl(process_t *proc, void *addr, size_t length) {
     /* Clear the PTEs, shoot down every CPU's TLB, then release the frames
      * (refcount-aware: sole owner frees, COW peers just drop a ref). */
     extern void shmf_range(uint64_t *pml4, uint64_t va, uint64_t len, bool unmap);
-    shmf_range(proc->pml4, v, pages * PAGE_SIZE, true);   /* MAP_SHARED file write-back */
-    vmm_unmap_range_release_in(proc->pml4, v, pages);
+    uint64_t *const pml4 = proc->pml4;
+    shmf_range(pml4, v, pages * PAGE_SIZE, true);   /* MAP_SHARED file write-back */
+    user_unmap_range(pml4, v, pages);
 
     proc_mmap_region_t *found = NULL;
     uint64_t lf = mmreg_lock_take();
@@ -2370,6 +2402,15 @@ static process_t* allocate_process(void) {
 }
 
 #define INDEVOS_KSTACK_BYTES (16 * 1024)
+
+/* May vmm_destroy_address_space(@pml4) stop at scheduling points?  Only when
+ * the running thread's own process does not use @pml4: a switch back to it
+ * would load its half-freed tables. */
+bool process_may_resched_in_destroy(const uint64_t *pml4) {
+    thread_t *t = scheduler_get_current_thread();
+    process_t *o = t ? (process_t *)t->owner_process : NULL;
+    return o && o->pml4 && o->pml4 != pml4;
+}
 
 static void process_release(process_t *proc) {
     if (!proc) return;
@@ -4788,6 +4829,7 @@ int sys_nanosleep(const timespec_ind_t *req, timespec_ind_t *rem) {
              * a sleeping thread must not migrate onto CPU0 and crowd kmain). */
             if (on_kmain || smp_cpu_index_fast() != 0) sys_wait_inplace_us(dl, true);
             else sys_wait_step_us(dl);   /* preemptible: kmain can run */
+            sched_resched_point();       /* others waiting: do not keep the CPU for the whole sleep */
         }
     }
     return 0;

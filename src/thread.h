@@ -72,7 +72,8 @@ typedef struct thread {
      * this thread's stack. Pickers never dequeue an on_cpu thread. */
     volatile int on_cpu;
     /* 1 = user thread parked in-kernel (wait/sleep) — preemptible with a
-     * ring-0 frame; 2 = BSP boot thread (ash) parked in sys_wait. */
+     * ring-0 frame; 2 = BSP boot thread (ash) parked in sys_wait;
+     * 3 = inside sched_resched_point(). */
     volatile int kwait;
     /* c18: 1 while sleeping in kpoll_sleep_ms(): kpoll_wake() wakes it */
     volatile int kpoll_waiting;
@@ -118,6 +119,7 @@ thread_t* thread_create(const char *name, void (*entry)(void*), void *arg,
                        uint64_t stack_size, thread_priority_t priority);
 void thread_destroy(thread_t *thread);
 void thread_yield(void);
+void sched_resched_point(void);   /* idt.c: give the CPU away mid-syscall if the slice ran out */
 void thread_sleep(uint64_t milliseconds);
 void thread_wake(thread_t *thread);
 /* on_cpu handoff (see thread_t.on_cpu). */
