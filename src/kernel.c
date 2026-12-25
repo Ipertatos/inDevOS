@@ -290,6 +290,11 @@ void kmain(void) {
     bootlog_stage("mouse");
     klog_info("Initializing mouse\n");
     mouse_init();
+
+    /* Laptop touchpad over AMD I2C (HID-over-I2C, mouse mode). Inert unless
+     * the ACPI tables list an AMDI0010 controller. */
+    bootlog_stage("i2c-hid");
+    { extern void i2c_hid_init(void); i2c_hid_init(); }
     
     // Initialize RTC (wall-clock time)
     rtc_init();
@@ -482,6 +487,7 @@ void kmain(void) {
         keyboard_poll();
 
         mouse_poll();
+        { extern void i2c_hid_poll(void); i2c_hid_poll(); }
 
         /* Drive the desktop compositor from the kernel loop. Ring-0
          * preemption does not yet switch kernel stacks, so the desktop

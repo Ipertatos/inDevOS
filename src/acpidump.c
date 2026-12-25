@@ -421,3 +421,9 @@ void acpidump_command(int argc, char **argv) {
     if (list.buf) kfree(list.buf);
     if (hints.buf) kfree(hints.buf);
 }
+
+/* Byte-scan helpers shared with the I2C-HID touchpad driver (i2c_hid.c). */
+sdt_t *acpidump_table_at(uint64_t phys) { return ad_table_at(phys); }
+void acpidump_enclosing_device(const uint8_t *aml, uint32_t len, uint32_t off, char *out, int outsz) {
+    ad_enclosing_device(aml, len, off, out, outsz);
+}

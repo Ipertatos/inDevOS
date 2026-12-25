@@ -442,7 +442,7 @@ static const char *const zeus_command_names[] = {
     "timertest", "touch", "tui", "tuidesktop", "udpverbose",     "unmount", "unset", "udp_test",
     "usb", "usbenum", "usbkeyboard", "usbpoll", "useradd", "userdel",
     "users", "version", "wc", "whoami", "xhci", "lsusb", "usbnet", "lxtrace",
-    "uptime", "execsym", "trace", "acpidump", "execcache",
+    "uptime", "execsym", "trace", "acpidump", "execcache", "touchpad",
     (const char *)0
 };
 
@@ -2028,6 +2028,10 @@ void zeus_execute_command(ZeusShell* shell, int argc, char* argv[]) {
         if (argc > 1 && kstrcmp(argv[1], "rndis") == 0) usb_net_prefer_rndis = 1;
         else if (argc > 1 && kstrcmp(argv[1], "ecm") == 0) usb_net_prefer_rndis = 0;
         usb_net_status();
+    } else if (kstrcmp(command, "touchpad") == 0) {
+        /* touchpad [raw|rescan]: I2C controllers, I2C-HID devices, report stats */
+        extern void i2c_hid_command(int argc, char **argv);
+        i2c_hid_command(argc, argv);
     } else if (kstrcmp(command, "acpidump") == 0) {
         /* acpidump [-h] [/dir]: raw ACPI tables + PCI list + touchpad hints */
         extern void acpidump_command(int argc, char **argv);
