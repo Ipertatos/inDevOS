@@ -4051,7 +4051,7 @@ static long lx_dispatch(linux_syscall_frame_t *fr) {
     case LX_uname: {
         lx_utsname_t u;
         memset(&u, 0, sizeof(u));
-        kstrncpy(u.sysname, "Linux", sizeof(u.sysname));
+        kstrncpy(u.sysname, "inDevOS", sizeof(u.sysname));
         kstrncpy(u.nodename, "indevos", sizeof(u.nodename));
         kstrncpy(u.release, "6.1.0-indevos", sizeof(u.release));
         kstrncpy(u.version, "#1 inDevOS Linux ABI layer", sizeof(u.version));
